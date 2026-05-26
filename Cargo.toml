@@ -1,11 +1,14 @@
 [package]
 name = "llm-manager"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Native desktop manager for LiteLLM + Ollama — GPU-aware model browser, proxy lifecycle, and MCP server configuration in one binary"
 authors = ["jlbrian7 <jlbrian7@gmail.com>"]
 license = "Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/jlbrian7/llm-manager"
+keywords = ["llm", "ollama", "litellm", "gui", "ai"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "llm-manager"
@@ -62,3 +65,42 @@ mockito = "1"
 tempfile = "3"
 
 [build-dependencies]
+
+# ---------------------------------------------------------------------------
+# Packaging metadata
+# ---------------------------------------------------------------------------
+
+# cargo-deb: build a .deb with `cargo deb`
+[package.metadata.deb]
+section = "utils"
+priority = "optional"
+# Runtime deps for the dynamically-linked GUI binary on Debian/Ubuntu.
+depends = "libc6, libssl3, libgl1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxkbcommon0"
+suggests = "ollama, nvidia-cuda-toolkit"
+assets = [
+  ["target/release/llm-manager", "usr/bin/llm-manager", "755"],
+  ["assets/llm-manager.desktop", "usr/share/applications/llm-manager.desktop", "644"],
+  ["README.md", "usr/share/doc/llm-manager/README.md", "644"],
+]
+
+# cargo-generate-rpm: build a .rpm with `cargo generate-rpm`
+[package.metadata.generate-rpm]
+assets = [
+  { source = "target/release/llm-manager", dest = "/usr/bin/llm-manager", mode = "755" },
+  { source = "assets/llm-manager.desktop", dest = "/usr/share/applications/llm-manager.desktop", mode = "644" },
+  { source = "README.md", dest = "/usr/share/doc/llm-manager/README.md", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+glibc = ">= 2.17"
+openssl = ">= 3"
+
+# cargo-bundle: build a macOS .app bundle with `cargo bundle --release`
+[package.metadata.bundle]
+name = "llm-manager"
+identifier = "com.jlbrian7.llm-manager"
+short_description = "Native desktop manager for LiteLLM + Ollama"
+long_description = "GPU-aware model browser, proxy lifecycle control, and MCP server configuration for local LLMs."
+icon = ["assets/icon.icns", "assets/icon.png"]
+category = "Developer Tool"
+copyright = "Copyright 2024 jlbrian7"

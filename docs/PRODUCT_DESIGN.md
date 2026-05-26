@@ -89,3 +89,7 @@ Apache 2.0. Reasoning:
 - Apache 2.0 adds an explicit patent grant, which is relevant given the novelty of the MCP + LiteLLM + Ollama integration
 - Permissive licensing encourages ecosystem adoption without preventing future commercial offerings
 - Compatible with all dependency licenses in the tree
+
+## Naming research
+
+See [Jackshaft Naming Research](JACKSHAFT_NAMING_RESEARCH.md) for the current rationale, quick collision screen, and follow-up clearance steps for the leading rename candidate.

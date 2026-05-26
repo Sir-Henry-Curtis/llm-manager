@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=llm-manager
+Comment=Native desktop manager for LiteLLM + Ollama
+Exec=llm-manager
+Icon=llm-manager
+Terminal=false
+Type=Application
+Categories=Development;Utility;
+Keywords=llm;ai;ollama;litellm;local;
+StartupWMClass=llm-manager

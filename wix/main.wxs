@@ -1,0 +1,113 @@
+<?xml version='1.0' encoding='windows-1252'?>
+<!--
+  Windows installer for llm-manager.
+  Build with: cargo wix --nocapture
+  Requires: cargo install cargo-wix  AND  WiX Toolset v3 in PATH.
+-->
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+
+  <Product
+    Id='*'
+    Name='llm-manager'
+    UpgradeCode='B7C4E2A1-3F8D-4B92-A6E0-1D5C9F2E8A47'
+    Manufacturer='jlbrian7'
+    Language='1033'
+    Codepage='1252'
+    Version='!(bind.FileVersion.ProductExecutable)'>
+
+    <Package
+      Id='*'
+      Keywords='Installer'
+      Description='Native desktop manager for LiteLLM and Ollama'
+      Manufacturer='jlbrian7'
+      InstallerVersion='450'
+      Languages='1033'
+      Compressed='yes'
+      InstallScope='perMachine'
+      SummaryCodepage='1252' />
+
+    <!-- Always upgrade; never allow side-by-side installs. -->
+    <MajorUpgrade
+      Schedule='afterInstallInitialize'
+      DowngradeErrorMessage='A newer version of llm-manager is already installed.' />
+
+    <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1' />
+    <Property Id='DiskPrompt' Value='llm-manager Installation' />
+
+    <Directory Id='TARGETDIR' Name='SourceDir'>
+      <Directory Id='ProgramFiles64Folder' Name='PFiles'>
+        <Directory Id='APPLICATIONFOLDER' Name='llm-manager'>
+
+          <!-- Main executable -->
+          <Component Id='ApplicationFiles' Guid='*'>
+            <File
+              Id='ProductExecutable'
+              Name='llm-manager.exe'
+              DiskId='1'
+              Source='target\$(var.Profile)\llm-manager.exe'
+              KeyPath='yes' />
+          </Component>
+
+          <!-- Add install dir to system PATH -->
+          <Component Id='PathEntry' Guid='*'>
+            <Environment
+              Id='PATH'
+              Name='PATH'
+              Value='[APPLICATIONFOLDER]'
+              Permanent='no'
+              Part='last'
+              Action='set'
+              System='yes' />
+            <RegistryValue
+              Root='HKLM'
+              Key='Software\llm-manager'
+              Name='PathSet'
+              Type='integer'
+              Value='1'
+              KeyPath='yes' />
+          </Component>
+
+        </Directory>
+      </Directory>
+
+      <!-- Start menu shortcut -->
+      <Directory Id='ProgramMenuFolder'>
+        <Directory Id='ApplicationProgramsFolder' Name='llm-manager'>
+          <Component Id='ApplicationShortcut' Guid='*'>
+            <Shortcut
+              Id='ApplicationStartMenuShortcut'
+              Name='llm-manager'
+              Description='Native desktop manager for LiteLLM and Ollama'
+              Target='[APPLICATIONFOLDER]llm-manager.exe'
+              WorkingDirectory='APPLICATIONFOLDER' />
+            <RemoveFolder
+              Id='CleanUpShortCut'
+              Directory='ApplicationProgramsFolder'
+              On='uninstall' />
+            <RegistryValue
+              Root='HKCU'
+              Key='Software\llm-manager'
+              Name='Installed'
+              Type='integer'
+              Value='1'
+              KeyPath='yes' />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature
+      Id='ProductFeature'
+      Title='llm-manager'
+      Level='1'>
+      <ComponentRef Id='ApplicationFiles' />
+      <ComponentRef Id='PathEntry' />
+      <ComponentRef Id='ApplicationShortcut' />
+    </Feature>
+
+    <!-- Simple install UI -->
+    <UIRef Id='WixUI_Minimal' />
+    <Property Id='WIXUI_INSTALLDIR' Value='APPLICATIONFOLDER' />
+
+  </Product>
+</Wix>
