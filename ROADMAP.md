@@ -67,6 +67,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - No installation ships with `sk-local` as the active key unless the user explicitly sets it.
 - The GUI allows a non-technical user to find and copy their API key without editing TOML.
 - Rotating the key does not require manually restarting the proxy.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -94,6 +98,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - Stale models are flagged automatically on every poll cycle.
 - A user can queue three models and walk away; they download sequentially without intervention.
 - Canceling a download does not leave the model in a broken partial state.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -122,6 +130,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - Per-model stats persist across app restarts.
 - CUDA failures surface as a human-readable banner within one poll cycle.
 - All log parsing and stats logic is covered by unit tests.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -143,6 +155,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 - A user with no database can open a minimal admin UI or receive a clear explanation of what requires PostgreSQL.
 - The admin UI button is always visible but clearly disabled when the proxy is not running.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -168,6 +184,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - Each platform package installs without a Rust toolchain.
 - The CI release workflow runs unattended and produces signed artifacts.
 - A `brew install llm-manager/tap/llm-manager` command works on macOS.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -194,6 +214,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - A config with one Ollama model and one llama.cpp model starts the proxy correctly.
 - Backend health is visible at a glance without opening individual model cards.
 - LM Studio models can be imported in under 30 seconds.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -219,6 +243,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - A misconfigured MCP server is flagged within one poll cycle of the app opening.
 - Auto-discovery finds a locally installed stdio server without the user knowing the config path.
 - MCP server logs are accessible without opening a terminal.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -244,6 +272,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - Model browsing continues to work if `ollama.com` changes its HTML structure.
 - A routing rule configured in the GUI is reflected in the LiteLLM YAML on the next restart.
 - VRAM eviction fires automatically; no user action required.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -271,6 +303,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - After enabling launch-at-login, the proxy is available before the user opens any window.
 - Tray icon correctly reflects proxy state within one poll cycle.
 - Wayland session has no XWayland dependency.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -298,6 +334,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - A user on v0.11.0 sees a banner when v0.12.0 ships and can apply the update from the GUI.
 - SHA-256 verification prevents a corrupted download from being applied.
 - The release workflow is repeatable by any maintainer following `RELEASE.md`.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -326,6 +366,10 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 - A small team (3–5 developers) can use llm-manager as their local AI proxy for one month without a maintainer being on-call.
 - All doc files are consistent with the released version.
 - `CHANGELOG.md` covers every release.
+- `cargo test` passes with zero failures on Linux and macOS.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
