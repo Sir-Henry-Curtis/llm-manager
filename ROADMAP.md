@@ -196,7 +196,41 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 7 — Multi-Backend Support (v0.8.0)
+## Milestone 7 — Setup Resilience & Subprocess Interaction (v0.8.0)
+
+**Goal:** The setup flow never freezes. Every subprocess spawned during installation has its output visible in the GUI. When a subprocess needs user input, a modal captures the response and pipes it back — no console window, no silent hang. Broken or partial installs can be detected and repaired without starting over.
+
+**Background:** During cross-platform testing (Windows and Linux) the setup froze silently. On Windows, `winget` prompted for the Microsoft Store source agreement (`[Y] Yes  [N] No:`); on Linux a similar interactive prompt appeared. Because all child processes were spawned with `Stdio::null()`, the prompt was invisible and stdin was a blocking read with no responder — the process hung indefinitely. The fix is not to suppress prompts with `--yes` flags; it is to bring all subprocess interaction into the GUI.
+
+**Done when:** A user can run setup from the GUI on any supported platform, see every line of output in the log pane as it happens, and respond to any installer prompt via a modal dialog. If the setup is interrupted or fails partway through, the GUI shows exactly which components are missing and offers a targeted repair.
+
+| Task | Notes | Status |
+| --- | --- | --- |
+| Suppress Windows console window | `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` in `main.rs`; the log pane is the output destination — no console window even in debug | todo |
+| Log pane as persistent bottom panel | Remove `CollapsingHeader`; replace with `TopBottomPanel::bottom` that is always visible and user-resizable (min height ~120 px); setup output and LiteLLM log both appear here | todo |
+| Subprocess stdout/stderr → log pane | All child processes in `run_setup_logged` use `Stdio::piped()`; reader threads stream stdout and stderr line-by-line into `push_log_line` via the existing log path | todo |
+| stdin from null by default | Child processes receive `Stdio::null()` on stdin so they get EOF instead of blocking on a terminal read; removes the freeze for non-interactive programs | todo |
+| Prompt detection → modal | Lines ending with `?` or matching `[Y/N]`, `[Y] Yes  [N] No`, `(y/n)`, or similar patterns pause the reader and open a modal; user response is written back to the child's stdin; reading resumes | todo |
+| Install state detection | `setup::install_state() -> InstallState` enum: `Complete`, `MissingUv`, `MissingVenv`, `MissingLitellm`, `MissingOllama`; each component checked independently | todo |
+| Setup section shows component status | LED per component (uv, Python venv, LiteLLM, Ollama); "Repair" button reruns only missing steps; "Reinstall" button forces all steps | todo |
+| Tests: prompt pattern detection | Unit tests for the prompt-line detector: true positives (known patterns), false positives must be zero on normal log output | todo |
+| Tests: install state detection | Each `InstallState` variant produced correctly given known filesystem fixtures | todo |
+
+**Acceptance criteria:**
+
+- Setup runs to completion on Linux, macOS, and Windows without any console window appearing.
+- Every line of subprocess output is visible in the log pane as it is produced.
+- A `[Y/N]` prompt from any installer surfaces as a GUI modal within one repaint cycle.
+- A partial install (e.g., uv downloaded but LiteLLM missing) is detected and repaired without reinstalling uv or the venv.
+- `cargo test` passes with zero failures on Linux, macOS, and Windows.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new logic (prompt detection, install state) is covered by unit tests.
+
+---
+
+## Milestone 8 — Multi-Backend Support (v0.9.0)
+
 
 **Goal:** llm-manager works with backends beyond local Ollama: llama.cpp servers, vLLM, LM Studio, and remote Ollama instances on other machines.
 
@@ -226,7 +260,7 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 8 — MCP Server Management (v0.9.0)
+## Milestone 9 — MCP Server Management (v0.10.0)
 
 **Goal:** MCP servers are first-class citizens with health monitoring, auto-discovery, and log access — not just config entries that may or may not be working.
 
@@ -255,7 +289,7 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 9 — Model Routing and VRAM Policies (v0.10.0)
+## Milestone 10 — Model Routing and VRAM Policies (v0.11.0)
 
 **Goal:** Replace brittle HTML scraping with a reliable model index, add routing rules for multi-backend setups, and manage VRAM automatically when multiple models compete for GPU memory.
 
@@ -284,7 +318,7 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 10 — OS Integration (v0.11.0)
+## Milestone 11 — OS Integration (v0.12.0)
 
 **Goal:** llm-manager lives in the system tray, starts with the OS, and manages the proxy lifecycle without the main window needing to be open.
 
@@ -315,7 +349,7 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 11 — Auto-Update and Release Gates (v0.12.0)
+## Milestone 12 — Auto-Update and Release Gates (v0.13.0)
 
 **Goal:** The app keeps itself up to date without user intervention and ships through a reproducible, auditable release process.
 
@@ -346,7 +380,7 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 12 — v1.0 Production Readiness (v1.0.0)
+## Milestone 13 — v1.0 Production Readiness (v1.0.0)
 
 **Goal:** llm-manager is stable enough to be used as local AI infrastructure by a small team without requiring manual maintenance. All three platforms pass a structured QA checklist. Documentation is complete.
 
@@ -408,8 +442,11 @@ Cross-cutting issues tracked here; assigned to milestones above.
 
 | Issue | Milestone |
 | --- | --- |
-| HTML scraping breaks on JS-rendered ollama.com pages | M9 |
-| VRAM `params × 0.6 GB` heuristic is ±30% accurate | M9 (index) / ongoing |
+| Setup freezes on any interactive installer prompt (winget, pip, curl pipe) | M7 |
+| Subprocess output invisible during setup — user cannot diagnose a stalled install | M7 |
+| Windows console window appears even in GUI mode | M7 |
+| HTML scraping breaks on JS-rendered ollama.com pages | M10 |
+| VRAM `params × 0.6 GB` heuristic is ±30% accurate | M10 (index) / ongoing |
 | LiteLLM admin UI requires PostgreSQL | M5 |
 | No Ollama version check on startup — CUDA failures surface as cryptic banners | M4 |
 | No mid-pull resume — bulk queue restarts from scratch on cancel | M3 |
@@ -427,9 +464,10 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | 4 — Observability | v0.5.0 | Log viewer, stats, latency | ✅ |
 | 5 — LiteLLM Admin Integration | v0.6.0 | Admin UI, SQLite backend | ✅ |
 | 6 — Distribution Packages | v0.7.0 | .deb, .dmg, .msi, Flatpak | ✅ |
-| 7 — Multi-Backend Support | v0.8.0 | llama.cpp, vLLM, LM Studio | todo |
-| 8 — MCP Server Management | v0.9.0 | Health checks, auto-discover | todo |
-| 9 — Model Routing and VRAM Policies | v0.10.0 | Routing rules, eviction, index | todo |
-| 10 — OS Integration | v0.11.0 | Tray, autostart, Wayland | todo |
-| 11 — Auto-Update and Release Gates | v0.12.0 | Self-update, CI pipeline | todo |
-| 12 — v1.0 Production Readiness | v1.0.0 | QA, plugin API, docs complete | todo |
+| 7 — Setup Resilience & Subprocess Interaction | v0.8.0 | Log pane, stdio capture, prompt modals, repair | todo |
+| 8 — Multi-Backend Support | v0.9.0 | llama.cpp, vLLM, LM Studio | todo |
+| 9 — MCP Server Management | v0.10.0 | Health checks, auto-discover | todo |
+| 10 — Model Routing and VRAM Policies | v0.11.0 | Routing rules, eviction, index | todo |
+| 11 — OS Integration | v0.12.0 | Tray, autostart, Wayland | todo |
+| 12 — Auto-Update and Release Gates | v0.13.0 | Self-update, CI pipeline | todo |
+| 13 — v1.0 Production Readiness | v1.0.0 | QA, plugin API, docs complete | todo |
