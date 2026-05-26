@@ -1,0 +1,2155 @@
+use crate::config::{config_path, AppConfig, McpServerConfig, ModelConfig};
+use crate::{gpu, health, ollama, process, setup};
+use crate::process::process_alive;
+use egui::{Align, Color32, Layout, RichText};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const OLLAMA_DEFAULT_BASE: &str = "http://localhost:11434";
+
+// ---------------------------------------------------------------------------
+// State types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelStatus {
+    Unknown,
+    Available,
+    NotFound,
+    Pulling { fraction: f32, text: String },
+    PullError(String),
+    Deleting,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelUiState {
+    pub name: String,
+    pub ollama_model: String,
+    pub description: String,
+    pub ollama_base: String,
+    pub size_hint: String,
+    pub status: ModelStatus,
+    /// Available size tags for this model family fetched from the Ollama registry.
+    pub available_tags: Option<Vec<String>>,
+    pub tags_loading: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResultEntry {
+    pub model: ollama::RegistryModel,
+    pub tags: Option<Vec<String>>,
+    pub tags_loading: bool,
+    /// None = not yet checked; Some(true) = manifest exists; Some(false) = 404 (not published).
+    pub registry_available: Option<bool>,
+}
+
+#[derive(Debug)]
+pub struct GuiState {
+    pub litellm_pid_alive: bool,
+    pub litellm_api_ok: bool,
+    pub litellm_starting: bool,
+    pub litellm_stopping: bool,
+    pub setup_ready: bool,
+    pub setup_in_progress: bool,
+    pub setup_log: Vec<String>,
+    pub ollama_online: bool,
+    pub models: Vec<ModelUiState>,
+    pub proxy_host: String,
+    pub proxy_port: u16,
+    // GPU / loaded models (updated every poll cycle)
+    pub gpu_info: Option<gpu::GpuInfo>,
+    pub ollama_loaded: Vec<ollama::LoadedModel>,
+    // CPU usage (0.0–1.0), updated every poll cycle
+    pub cpu_usage: f32,
+    prev_cpu_idle: u64,
+    prev_cpu_total: u64,
+    // Registry search
+    pub search_query_buf: String,
+    pub search_trigger: bool,
+    pub search_results: Vec<SearchResultEntry>,
+    pub search_busy: bool,
+    pub search_error: Option<String>,
+    // Popular models (pre-fetched at startup)
+    pub popular_results: Vec<SearchResultEntry>,
+    pub popular_loaded: bool,
+    // Deferred actions processed in update()
+    pub pending_add: Option<(String, String)>,       // (model_name, tag)
+    pub pending_unload: Option<String>,              // ollama_model string
+    pub pending_switch: Option<(String, String, String)>, // (display_name, old_model, new_model)
+    pub pending_cpu_warning: Option<(String, String)>,    // (model_name, tag) → opens modal
+    pub pending_remove: Option<String>,              // display_name → remove from config
+    pub pending_remove_mcp: Option<String>,          // mcp server name → remove from config
+}
+
+impl GuiState {
+    fn from_config(cfg: &AppConfig) -> Self {
+        let models = cfg
+            .models
+            .iter()
+            .map(|m| ModelUiState {
+                name: m.name.clone(),
+                ollama_model: m.ollama_model.clone(),
+                description: m.description.clone(),
+                ollama_base: m.ollama_base.clone(),
+                size_hint: m.size_hint.clone(),
+                status: ModelStatus::Unknown,
+                available_tags: None,
+                tags_loading: true,
+            })
+            .collect();
+
+        Self {
+            litellm_pid_alive: false,
+            litellm_api_ok: false,
+            litellm_starting: false,
+            litellm_stopping: false,
+            setup_ready: setup::is_ready(),
+            setup_in_progress: false,
+            setup_log: Vec::new(),
+            ollama_online: false,
+            models,
+            proxy_host: cfg.server.host.clone(),
+            proxy_port: cfg.server.port,
+            gpu_info: None,
+            ollama_loaded: Vec::new(),
+            cpu_usage: 0.0,
+            prev_cpu_idle: 0,
+            prev_cpu_total: 0,
+            search_query_buf: String::new(),
+            search_trigger: false,
+            search_results: Vec::new(),
+            search_busy: false,
+            search_error: None,
+            popular_results: Vec::new(),
+            popular_loaded: false,
+            pending_add: None,
+            pending_unload: None,
+            pending_switch: None,
+            pending_cpu_warning: None,
+            pending_remove: None,
+            pending_remove_mcp: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum McpTransport {
+    Http,
+    Stdio,
+}
+
+// ---------------------------------------------------------------------------
+// App struct
+// ---------------------------------------------------------------------------
+
+pub struct LLMManagerApp {
+    state: Arc<Mutex<GuiState>>,
+    config: AppConfig,
+    polling_started: bool,
+    popular_fetch_started: bool,
+    model_tags_fetch_started: bool,
+    db_url: String,
+    /// Model pending CPU-only confirmation: (model_name, tag)
+    cpu_warning_modal: Option<(String, String)>,
+    // MCP server add-form state
+    mcp_new_name: String,
+    mcp_new_transport: McpTransport,
+    mcp_new_url: String,
+    mcp_new_command: String,
+    mcp_new_args: String,
+    mcp_add_error: Option<String>,
+}
+
+impl LLMManagerApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, config: AppConfig) -> Self {
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        cc.egui_ctx.set_style(style);
+
+        let state = Arc::new(Mutex::new(GuiState::from_config(&config)));
+        state.lock().unwrap().gpu_info = gpu::detect();
+
+        let db_url = config.server.database_url.clone().unwrap_or_default();
+
+        Self {
+            state,
+            config,
+            polling_started: false,
+            popular_fetch_started: false,
+            model_tags_fetch_started: false,
+            db_url,
+            cpu_warning_modal: None,
+            mcp_new_name: String::new(),
+            mcp_new_transport: McpTransport::Http,
+            mcp_new_url: String::new(),
+            mcp_new_command: String::new(),
+            mcp_new_args: String::new(),
+            mcp_add_error: None,
+        }
+    }
+}
+
+impl eframe::App for LLMManagerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.polling_started {
+            self.polling_started = true;
+            start_status_polling(Arc::clone(&self.state), ctx.clone());
+        }
+        if !self.popular_fetch_started {
+            self.popular_fetch_started = true;
+            start_popular_fetch(Arc::clone(&self.state), ctx.clone());
+        }
+        if !self.model_tags_fetch_started {
+            self.model_tags_fetch_started = true;
+            start_model_tags_fetch(Arc::clone(&self.state), ctx.clone());
+        }
+
+        ctx.request_repaint_after(Duration::from_secs(3));
+
+        // ── Top panel ────────────────────────────────────────────────────────
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading(RichText::new("llm-manager").size(20.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let s = self.state.lock().unwrap();
+                    let (color, label) = if s.litellm_starting {
+                        (Color32::YELLOW, "Starting…")
+                    } else if s.litellm_stopping {
+                        (Color32::YELLOW, "Stopping…")
+                    } else if s.litellm_api_ok {
+                        (Color32::GREEN, "API Ready")
+                    } else if s.litellm_pid_alive {
+                        (Color32::YELLOW, "Starting up")
+                    } else {
+                        (Color32::LIGHT_RED, "Stopped")
+                    };
+                    ui.label(format!("LiteLLM — {label}"));
+                    led(ui, color);
+                });
+            });
+
+            // System resource bars
+            {
+                let s = self.state.lock().unwrap();
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if let Some(gpu) = &s.gpu_info {
+                        ui.label(
+                            RichText::new(&gpu.name)
+                                .small()
+                                .color(Color32::from_rgb(155, 155, 155)),
+                        );
+                        draw_vram_bar(ui, gpu, &s.ollama_loaded);
+
+                        for m in &s.ollama_loaded {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({:.1} GB)",
+                                    m.name,
+                                    m.size_vram_mb as f32 / 1024.0
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                    }
+
+                    // CPU bar pinned to the far right
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        draw_cpu_bar(ui, s.cpu_usage);
+                    });
+                });
+            }
+            ui.add_space(4.0);
+        });
+
+        // ── Bottom panel ────────────────────────────────────────────────────
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Config:").weak().small());
+                ui.label(
+                    RichText::new(config_path().display().to_string())
+                        .monospace()
+                        .small()
+                        .weak(),
+                );
+            });
+            ui.add_space(4.0);
+        });
+
+        // ── Central panel ────────────────────────────────────────────────────
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    self.draw_proxy_controls(ui, ctx);
+                    ui.add_space(8.0);
+                    self.draw_setup_section(ui, ctx);
+                    ui.add_space(8.0);
+                    self.draw_models_section(ui, ctx);
+                    ui.add_space(8.0);
+                    self.draw_mcp_section(ui);
+                    ui.add_space(8.0);
+                    ui.allocate_space(ui.available_size());
+                });
+        });
+
+        // Process deferred actions (require &mut self, outside draw closures)
+        let pending_add = self.state.lock().unwrap().pending_add.take();
+        if let Some((model_name, tag)) = pending_add {
+            self.do_add_model(ctx.clone(), model_name, tag);
+        }
+
+        let pending_unload = self.state.lock().unwrap().pending_unload.take();
+        if let Some(ollama_model) = pending_unload {
+            self.do_unload(ctx.clone(), ollama_model);
+        }
+
+        let pending_switch = self.state.lock().unwrap().pending_switch.take();
+        if let Some((name, old_model, new_model)) = pending_switch {
+            self.do_switch_size(ctx.clone(), name, old_model, new_model);
+        }
+
+        let pending_remove = self.state.lock().unwrap().pending_remove.take();
+        if let Some(name) = pending_remove {
+            self.do_remove_model(name);
+        }
+
+        let pending_remove_mcp = self.state.lock().unwrap().pending_remove_mcp.take();
+        if let Some(name) = pending_remove_mcp {
+            self.do_remove_mcp_server(name);
+        }
+
+        // Promote any new CPU-warning request into the modal field
+        let pending_cpu_warning = self.state.lock().unwrap().pending_cpu_warning.take();
+        if let Some(data) = pending_cpu_warning {
+            self.cpu_warning_modal = Some(data);
+        }
+
+        // Show the CPU-only warning modal if active
+        if let Some((model_name, tag)) = self.cpu_warning_modal.clone() {
+            let mut confirmed = false;
+            let mut dismissed = false;
+            egui::Window::new("⚠  Model too large for GPU")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.label(RichText::new(format!(
+                        "{}:{} requires more VRAM than your GPU has.",
+                        model_name, tag
+                    )));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "It will run on CPU only, which will be significantly slower \
+                             than GPU inference.",
+                        )
+                        .weak(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Download anyway (CPU only)").clicked() {
+                            confirmed = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            dismissed = true;
+                        }
+                    });
+                });
+            if confirmed {
+                self.cpu_warning_modal = None;
+                self.do_add_model(ctx.clone(), model_name, tag);
+            } else if dismissed {
+                self.cpu_warning_modal = None;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom painter helpers
+// ---------------------------------------------------------------------------
+
+fn led(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let c = rect.center();
+        let r = 4.5_f32;
+        ui.painter().circle_filled(c, r + 2.5, color.linear_multiply(0.18));
+        ui.painter().circle_filled(c, r, color);
+        ui.painter()
+            .circle_filled(c + egui::vec2(-1.3, -1.3), r * 0.32, Color32::from_white_alpha(150));
+    }
+}
+
+fn led_off(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let c = rect.center();
+        let r = 4.5_f32;
+        ui.painter().circle_filled(c, r, Color32::from_rgb(45, 45, 45));
+        ui.painter()
+            .circle_stroke(c, r, egui::Stroke::new(1.0, color.linear_multiply(0.45)));
+    }
+}
+
+/// Segmented VRAM bar: green = Ollama, amber = other GPU usage, dark = free.
+fn draw_vram_bar(ui: &mut egui::Ui, gpu: &gpu::GpuInfo, loaded: &[ollama::LoadedModel]) {
+    let total = gpu.total_mb as f32;
+    let free = gpu.free_mb as f32;
+    let used = (total - free).max(0.0);
+    let ollama: f32 = loaded.iter().map(|m| m.size_vram_mb as f32).sum::<f32>().min(used);
+    let other = (used - ollama).max(0.0);
+
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 14.0), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let w = rect.width();
+    let h = rect.height();
+    let cr = egui::CornerRadius::same(4);
+
+    p.rect_filled(rect, cr, Color32::from_rgb(35, 35, 40));
+
+    if ollama > 0.0 {
+        let frac = (ollama / total).min(1.0);
+        p.rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(w * frac, h)),
+            cr,
+            Color32::from_rgb(50, 165, 80),
+        );
+    }
+    if other > 0.0 {
+        let of = (ollama / total).min(1.0);
+        let xf = (other / total).min(1.0 - of);
+        p.rect_filled(
+            egui::Rect::from_min_size(
+                rect.min + egui::vec2(w * of, 0.0),
+                egui::vec2(w * xf, h),
+            ),
+            egui::CornerRadius::ZERO,
+            Color32::from_rgb(200, 140, 40),
+        );
+    }
+
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!(
+            "{:.1} / {:.1} GB  ({}%)",
+            used / 1024.0,
+            total / 1024.0,
+            (used / total * 100.0) as u32
+        ),
+        egui::FontId::proportional(10.0),
+        Color32::WHITE,
+    );
+}
+
+/// Horizontal CPU usage bar (blue → yellow → red).
+fn draw_cpu_bar(ui: &mut egui::Ui, usage: f32) {
+    let frac = usage.clamp(0.0, 1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(160.0, 14.0), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let cr = egui::CornerRadius::same(4);
+
+    p.rect_filled(rect, cr, Color32::from_rgb(35, 35, 40));
+
+    if frac > 0.0 {
+        let bar_color = if frac < 0.6 {
+            Color32::from_rgb(50, 130, 210)
+        } else if frac < 0.85 {
+            Color32::from_rgb(220, 170, 40)
+        } else {
+            Color32::from_rgb(210, 60, 60)
+        };
+        p.rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * frac, rect.height())),
+            cr,
+            bar_color,
+        );
+    }
+
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("CPU  {:.0}%", frac * 100.0),
+        egui::FontId::proportional(10.0),
+        Color32::WHITE,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pill helpers
+// ---------------------------------------------------------------------------
+
+fn pill_color(too_large: bool) -> Color32 {
+    if too_large {
+        Color32::from_rgb(200, 95, 20)
+    } else {
+        Color32::from_rgb(40, 120, 70)
+    }
+}
+
+/// Non-clickable informational pill.
+fn pill(ui: &mut egui::Ui, label: &str, too_large: bool) -> egui::Response {
+    egui::Frame::new()
+        .fill(pill_color(too_large))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).small().color(Color32::WHITE));
+        })
+        .response
+}
+
+/// Non-clickable pill with white outline — marks the currently configured size.
+fn pill_selected(ui: &mut egui::Ui, label: &str, too_large: bool) -> egui::Response {
+    egui::Frame::new()
+        .fill(pill_color(too_large))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .stroke(egui::Stroke::new(1.5, Color32::WHITE))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).small().color(Color32::WHITE).strong());
+        })
+        .response
+}
+
+/// Clickable pill — fully custom-painted to own its interaction zone directly.
+///
+/// `egui::Button` uses auto-increment IDs that drift when conditional widgets
+/// appear before this pill, making click detection unreliable.  By calling
+/// `allocate_exact_size(Sense::click())` ourselves and painting manually we
+/// get a `Response` whose click/hover state is tied only to this rect — no ID
+/// collision, no z-order fighting with a second `interact` call.
+fn pill_button(ui: &mut egui::Ui, label: &str, too_large: bool) -> (egui::Response, bool) {
+    let font_id = egui::FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, Color32::WHITE);
+    let h_pad = 8.0_f32;
+    let v_pad = 3.0_f32;
+    let desired = egui::vec2(
+        galley.rect.width() + h_pad * 2.0,
+        (galley.rect.height() + v_pad * 2.0).max(18.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() {
+            pill_color(too_large).linear_multiply(1.25)
+        } else {
+            pill_color(too_large)
+        };
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(8), fill);
+        ui.painter().galley(
+            egui::pos2(
+                rect.min.x + h_pad,
+                rect.center().y - galley.rect.height() * 0.5,
+            ),
+            galley,
+            Color32::WHITE,
+        );
+    }
+    let clicked = resp.clicked();
+    (resp, clicked)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn parse_size_hint_gb(hint: &str) -> Option<f32> {
+    hint.split_whitespace().next()?.parse::<f32>().ok()
+}
+
+fn already_configured(config: &AppConfig, ollama_tag: &str) -> bool {
+    config.models.iter().any(|m| m.ollama_model == ollama_tag)
+}
+
+// ---------------------------------------------------------------------------
+// Section drawing
+// ---------------------------------------------------------------------------
+
+impl LLMManagerApp {
+    fn draw_proxy_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (running, starting, stopping, proxy_url) = {
+            let s = self.state.lock().unwrap();
+            let url = format!("http://{}:{}", s.proxy_host, s.proxy_port);
+            (s.litellm_pid_alive, s.litellm_starting, s.litellm_stopping, url)
+        };
+
+        let ui_url = format!("{proxy_url}/ui");
+        let docs_url = format!("{proxy_url}/docs");
+        let has_db = !self.db_url.is_empty();
+
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("LiteLLM Proxy").strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&proxy_url).monospace().weak());
+                });
+            });
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                let start_ok = !running && !starting && !stopping;
+                let stop_ok = running && !stopping && !starting;
+                if ui.add_enabled(start_ok, egui::Button::new("Start")).clicked() {
+                    self.do_start(ctx.clone());
+                }
+                if ui.add_enabled(stop_ok, egui::Button::new("Stop")).clicked() {
+                    self.do_stop(ctx.clone());
+                }
+                if ui.add_enabled(running, egui::Button::new("Restart")).clicked() {
+                    self.do_restart(ctx.clone());
+                }
+                ui.separator();
+                if ui.button("Open UI").clicked() {
+                    let _ = open::that(&ui_url);
+                }
+                if ui.button("API Docs").clicked() {
+                    let _ = open::that(&docs_url);
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("API key:").weak().small());
+                ui.label(RichText::new("sk-local").monospace().small());
+                ui.label(
+                    RichText::new("  (use as password for /ui login too)")
+                        .weak()
+                        .small(),
+                );
+            });
+
+            ui.add_space(2.0);
+            if has_db {
+                ui.horizontal(|ui| {
+                    led(ui, Color32::GREEN);
+                    ui.label(RichText::new("PostgreSQL configured — admin UI enabled").small());
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    led_off(ui, Color32::YELLOW);
+                    ui.label(
+                        RichText::new(
+                            "Admin UI (/ui) needs PostgreSQL — configure below to enable",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("DATABASE_URL:").small());
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.db_url)
+                            .hint_text("postgresql://user:pass@localhost/litellm")
+                            .desired_width(340.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if resp.lost_focus() && !self.db_url.is_empty() {
+                        self.save_db_url();
+                    }
+                    if ui
+                        .add_enabled(!self.db_url.is_empty(), egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        self.save_db_url();
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Quick start:  docker run -d --name litellm-db \
+                         -e POSTGRES_PASSWORD=litellm -e POSTGRES_DB=litellm \
+                         -p 5432:5432 postgres:16",
+                    )
+                    .small()
+                    .weak()
+                    .monospace(),
+                );
+            }
+        });
+    }
+
+    fn save_db_url(&mut self) {
+        let url = self.db_url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        self.config.server.database_url = Some(url.clone());
+        if let Err(e) = self.config.save(&config_path()) {
+            eprintln!("Failed to save config: {e}");
+        } else if let Ok(fresh) = AppConfig::load(&config_path()) {
+            self.config = fresh;
+        }
+    }
+
+    fn draw_setup_section(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (ready, in_progress, log) = {
+            let s = self.state.lock().unwrap();
+            (s.setup_ready, s.setup_in_progress, s.setup_log.clone())
+        };
+
+        if ready && !in_progress && log.is_empty() {
+            return;
+        }
+
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Environment Setup").strong());
+            ui.add_space(4.0);
+
+            if !ready {
+                ui.horizontal(|ui| {
+                    ui.colored_label(Color32::YELLOW, "Python environment not set up.");
+                    if !in_progress {
+                        if ui.button("Run Setup").clicked() {
+                            self.do_setup(ctx.clone());
+                        }
+                    } else {
+                        ui.add(egui::Spinner::new());
+                        ui.label("Installing…");
+                    }
+                });
+            } else if in_progress {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.colored_label(Color32::GREEN, "Reinstalling…");
+                });
+            }
+
+            if !log.is_empty() {
+                ui.add_space(4.0);
+                let text = log.join("\n");
+                egui::ScrollArea::vertical()
+                    .id_salt("setup_log_scroll")
+                    .max_height(140.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text.as_str())
+                                .font(egui::TextStyle::Monospace)
+                                .interactive(false)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+            }
+        });
+    }
+
+    fn draw_models_section(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (ollama_online, models, ollama_loaded, gpu_info) = {
+            let s = self.state.lock().unwrap();
+            (
+                s.ollama_online,
+                s.models.clone(),
+                s.ollama_loaded.clone(),
+                s.gpu_info.clone(),
+            )
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Ollama Models").size(16.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ollama_online {
+                    ui.label(RichText::new("Ollama Online").small());
+                    led(ui, Color32::GREEN);
+                } else {
+                    ui.label(RichText::new("Ollama Offline").small());
+                    led_off(ui, Color32::LIGHT_RED);
+                }
+            });
+        });
+
+        let models_dir = ollama::models_dir();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Stored in:").weak().small());
+            ui.label(
+                RichText::new(models_dir.display().to_string())
+                    .monospace()
+                    .small()
+                    .weak(),
+            );
+            if ui.small_button("Open folder").clicked() {
+                let _ = open::that(&models_dir);
+            }
+        });
+        ui.add_space(6.0);
+
+        // ── Configured models ─────────────────────────────────────────────
+        if models.is_empty() {
+            ui.colored_label(
+                Color32::GRAY,
+                "No models configured — run `llm-manager config init` to populate defaults.",
+            );
+        } else {
+            for model in &models {
+                let loaded_vram_mb = if matches!(model.status, ModelStatus::Deleting) {
+                    // Deleting — suppress the "In VRAM" badge so it doesn't flash during eviction
+                    None
+                } else {
+                    ollama_loaded
+                        .iter()
+                        .find(|l| ollama::tag_matches(&l.name, &model.ollama_model))
+                        .map(|l| l.size_vram_mb)
+                };
+                self.draw_model_card(ui, ctx, model, ollama_online, &gpu_info, loaded_vram_mb);
+                ui.add_space(6.0);
+            }
+        }
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        self.draw_search_section(ui, ctx, &gpu_info);
+        ui.add_space(8.0);
+
+        self.draw_popular_section(ui, &gpu_info);
+    }
+
+    fn draw_search_section(
+        &self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        gpu_info: &Option<gpu::GpuInfo>,
+    ) {
+        let (busy, error, results) = {
+            let s = self.state.lock().unwrap();
+            (s.search_busy, s.search_error.clone(), s.search_results.clone())
+        };
+
+        egui::CollapsingHeader::new(RichText::new("Search Ollama Registry").strong().small())
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                {
+                    let mut s = self.state.lock().unwrap();
+                    ui.horizontal(|ui| {
+                        let te = ui.add(
+                            egui::TextEdit::singleline(&mut s.search_query_buf)
+                                .hint_text("e.g. llama3, qwen, mistral…")
+                                .desired_width(240.0),
+                        );
+                        let enter = te.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let clicked = ui
+                            .add_enabled(
+                                !busy && !s.search_query_buf.is_empty(),
+                                egui::Button::new("Search"),
+                            )
+                            .clicked();
+                        if (enter || clicked) && !s.search_query_buf.is_empty() {
+                            s.search_trigger = true;
+                        }
+                        if busy {
+                            ui.add(egui::Spinner::new());
+                        }
+                    });
+                }
+
+                let trigger = {
+                    let mut s = self.state.lock().unwrap();
+                    let t = s.search_trigger;
+                    s.search_trigger = false;
+                    t
+                };
+                if trigger {
+                    let q = self.state.lock().unwrap().search_query_buf.clone();
+                    self.do_search_bg(ctx.clone(), q);
+                }
+
+                if let Some(err) = &error {
+                    ui.colored_label(Color32::LIGHT_RED, format!("Search failed: {err}"));
+                }
+
+                ui.add_space(4.0);
+                for entry in &results {
+                    self.draw_registry_card(ui, entry, gpu_info, false);
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
+    fn draw_popular_section(&self, ui: &mut egui::Ui, gpu_info: &Option<gpu::GpuInfo>) {
+        let (popular, popular_loaded) = {
+            let s = self.state.lock().unwrap();
+            (s.popular_results.clone(), s.popular_loaded)
+        };
+
+        let gpu_total_mb = gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(u64::MAX);
+
+        let fitting: Vec<&SearchResultEntry> = popular
+            .iter()
+            .filter(|e| {
+                // Hide models confirmed not in the registry (manifest 404).
+                if e.registry_available == Some(false) {
+                    return false;
+                }
+                // Hide models whose family is already in the configuration.
+                if self.config.models.iter().any(|m| {
+                    m.ollama_model.split(':').next() == Some(e.model.name.as_str())
+                }) {
+                    return false;
+                }
+                match &e.tags {
+                    Some(tags) if !tags.is_empty() => {
+                        // Sizes known: only show if at least one fits the GPU.
+                        tags.iter().any(|t| {
+                            ollama::estimate_vram_gb(t)
+                                .map_or(false, |v| (v * 1024.0) as u64 <= gpu_total_mb)
+                        })
+                    }
+                    Some(_) => {
+                        // Tags fetched but empty — JS-rendered page, size unknown.
+                        // We can't confirm it fits the GPU, so hide it.
+                        false
+                    }
+                    None => true, // Still loading — show with spinner until we know.
+                }
+            })
+            .take(10)
+            .collect();
+
+        ui.label(
+            RichText::new(if gpu_info.is_some() {
+                "Popular models that fit your GPU"
+            } else {
+                "Popular models"
+            })
+            .strong()
+            .small(),
+        );
+        ui.add_space(4.0);
+
+        if fitting.is_empty() && !popular_loaded {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label(RichText::new("Loading popular models…").small().weak());
+            });
+            return;
+        }
+
+        for entry in fitting {
+            self.draw_registry_card(ui, entry, gpu_info, true);
+            ui.add_space(4.0);
+        }
+    }
+
+    fn draw_registry_card(
+        &self,
+        ui: &mut egui::Ui,
+        entry: &SearchResultEntry,
+        gpu_info: &Option<gpu::GpuInfo>,
+        gpu_only_tags: bool,
+    ) {
+        let gpu_total_mb = gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(u64::MAX);
+
+        // Compute the auto-download target (largest GPU-fitting; fallback: smallest)
+        let auto_target: Option<(String, bool)> = entry.tags.as_ref().and_then(|tags| {
+            // Largest tag whose VRAM estimate fits
+            let best_gpu = tags.iter()
+                .filter_map(|t| ollama::estimate_vram_gb(t).map(|v| (t, v)))
+                .filter(|(_, v)| (v * 1024.0) as u64 <= gpu_total_mb)
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(t, _)| (t.clone(), false));
+
+            best_gpu.or_else(|| {
+                // All too large — pick smallest by estimate, else first tag
+                tags.iter()
+                    .min_by_key(|t| {
+                        (ollama::estimate_vram_gb(t).unwrap_or(f32::MAX) * 1000.0) as u64
+                    })
+                    .map(|t| (t.clone(), true)) // true = CPU-only warning
+            })
+        });
+
+        ui.push_id(&entry.model.name, |ui| { ui.group(|ui| {
+            ui.set_width(ui.available_width());
+
+            // ── Row 1: name  |  [right] size estimate + Download button ───
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&entry.model.name).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match &auto_target {
+                        Some((tag, is_cpu_only)) => {
+                            let full_tag = format!("{}:{}", entry.model.name, tag);
+                            let already_added = already_configured(&self.config, &full_tag);
+                            let btn_label = if already_added {
+                                "✓ Added"
+                            } else if *is_cpu_only {
+                                "Download (CPU)"
+                            } else {
+                                "Download"
+                            };
+                            if ui.add_enabled(!already_added, egui::Button::new(btn_label)).clicked() {
+                                if *is_cpu_only {
+                                    self.state.lock().unwrap().pending_cpu_warning =
+                                        Some((entry.model.name.clone(), tag.clone()));
+                                } else {
+                                    self.state.lock().unwrap().pending_add =
+                                        Some((entry.model.name.clone(), tag.clone()));
+                                }
+                            }
+                            if let Some(gb) = ollama::estimate_vram_gb(tag) {
+                                ui.label(
+                                    RichText::new(format!("~{gb:.0} GB"))
+                                        .color(Color32::from_rgb(160, 160, 170)),
+                                );
+                            }
+                        }
+                        None => {
+                            if entry.tags_loading {
+                                ui.add(egui::Spinner::new().size(14.0));
+                            } else {
+                                if ui.button("Download").clicked() {
+                                    self.state.lock().unwrap().pending_add =
+                                        Some((entry.model.name.clone(), "latest".to_string()));
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+
+            // ── Row 2: description (left 60%, readable) ────────────────────
+            if !entry.model.description.is_empty() {
+                ui.add_space(2.0);
+                let half_w = (ui.available_width() * 0.6).max(220.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(half_w, f32::INFINITY),
+                    egui::Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&entry.model.description)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(195, 195, 205)),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+            }
+
+            // ── Row 3: individual size pills (own row, no layout conflicts) ─
+            {
+                let show_pills = match &entry.tags {
+                    Some(tags) => !tags.is_empty(),
+                    None => entry.tags_loading,
+                };
+                if show_pills {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(tags) = &entry.tags {
+                            for tag in tags.iter().take(10) {
+                                let vram_gb = ollama::estimate_vram_gb(tag);
+                                let too_large = gpu_info
+                                    .as_ref()
+                                    .map_or(false, |g| vram_gb.map_or(false, |v| g.too_large(v)));
+                                if gpu_only_tags && too_large {
+                                    continue;
+                                }
+                                let full_tag = format!("{}:{}", entry.model.name, tag);
+                                let already_added = already_configured(&self.config, &full_tag);
+                                if already_added {
+                                    let resp = pill(ui, tag, false);
+                                    resp.on_hover_text("Already in your configured models");
+                                } else {
+                                    let (resp, clicked) = pill_button(ui, tag, too_large);
+                                    if too_large {
+                                        resp.on_hover_text(
+                                            "Too large for GPU — will run on CPU (very slow)",
+                                        );
+                                    } else if let Some(gb) = vram_gb {
+                                        resp.on_hover_text(format!(
+                                            "~{gb:.1} GB VRAM — click to add"
+                                        ));
+                                    }
+                                    if clicked {
+                                        if too_large {
+                                            self.state.lock().unwrap().pending_cpu_warning =
+                                                Some((entry.model.name.clone(), tag.clone()));
+                                        } else {
+                                            self.state.lock().unwrap().pending_add =
+                                                Some((entry.model.name.clone(), tag.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if entry.tags_loading {
+                            ui.add(egui::Spinner::new().size(12.0));
+                        }
+                    });
+                }
+            }
+        }); }); // group + push_id
+    }
+
+    fn draw_model_card(
+        &self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        model: &ModelUiState,
+        ollama_online: bool,
+        gpu_info: &Option<gpu::GpuInfo>,
+        loaded_vram_mb: Option<u64>,
+    ) {
+        let family = model.ollama_model.split(':').next().unwrap_or(&model.name);
+        let current_tag = model.ollama_model.split(':').nth(1).unwrap_or("latest");
+
+        ui.push_id(&model.name, |ui| { ui.group(|ui| {
+            ui.set_width(ui.available_width());
+
+            // ── Row 1: name / tag  ·  [right] status + action buttons ─────
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&model.name).strong().size(14.0));
+                ui.label(
+                    RichText::new(format!("({})", model.ollama_model))
+                        .small()
+                        .weak(),
+                );
+
+                if let Some(mb) = loaded_vram_mb {
+                    let (badge, color) = if mb == 0 {
+                        ("Loaded (CPU)".to_string(), Color32::from_rgb(200, 160, 60))
+                    } else {
+                        (
+                            format!("in VRAM ({:.1} GB)", mb as f32 / 1024.0),
+                            Color32::from_rgb(100, 200, 130),
+                        )
+                    };
+                    ui.label(RichText::new(badge).small().color(color));
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match &model.status {
+                        ModelStatus::Available => {
+                            if ui.small_button("Re-download").clicked() {
+                                self.do_pull(ctx.clone(), model);
+                            }
+                            if ui.small_button("Delete").clicked() {
+                                self.do_delete(ctx.clone(), model);
+                            }
+                            if loaded_vram_mb.is_some()
+                                && ui.small_button("Unload").clicked()
+                            {
+                                self.state.lock().unwrap().pending_unload =
+                                    Some(model.ollama_model.clone());
+                            }
+                            ui.label(RichText::new("Available").small().color(Color32::GREEN));
+                            led(ui, Color32::GREEN);
+                        }
+                        ModelStatus::Deleting => {
+                            ui.add(egui::Spinner::new().size(14.0));
+                            ui.colored_label(Color32::YELLOW, "Deleting…");
+                        }
+                        ModelStatus::NotFound => {
+                            if ollama_online {
+                                if ui.button("Download").clicked() {
+                                    self.do_pull(ctx.clone(), model);
+                                }
+                                if !model.size_hint.is_empty() {
+                                    ui.label(RichText::new(&model.size_hint).small().weak());
+                                }
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                self.state.lock().unwrap().pending_remove =
+                                    Some(model.name.clone());
+                            }
+                            ui.label(RichText::new("Not downloaded").small().weak());
+                            led_off(ui, Color32::GRAY);
+                        }
+                        ModelStatus::Pulling { fraction, text } => {
+                            let frac = *fraction;
+                            let pct = if frac > 0.0 {
+                                format!("{:.0}%", frac * 100.0)
+                            } else {
+                                text.clone()
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(160.0)
+                                    .text(pct),
+                            );
+                            ui.label(
+                                RichText::new("Downloading").small().color(Color32::LIGHT_BLUE),
+                            );
+                        }
+                        ModelStatus::PullError(e) => {
+                            if ollama_online && ui.small_button("Retry").clicked() {
+                                self.do_pull(ctx.clone(), model);
+                            }
+                            ui.colored_label(Color32::RED, "Error");
+                            ui.label(RichText::new(e).small().color(Color32::RED));
+                        }
+                        ModelStatus::Unknown => {
+                            ui.add(egui::Spinner::new().size(12.0));
+                            ui.label(RichText::new("Checking…").small().weak());
+                        }
+                    }
+                });
+            });
+
+            // ── Row 2: description ─────────────────────────────────────────
+            if !model.description.is_empty() {
+                ui.add_space(2.0);
+                let half_w = (ui.available_width() * 0.6).max(220.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(half_w, f32::INFINITY),
+                    egui::Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&model.description)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(195, 195, 205)),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+            }
+
+            // ── Row 3: size pills (sorted smallest → largest) ─────────────
+            {
+                let has_current = !current_tag.is_empty() && current_tag != "latest";
+                match &model.available_tags {
+                    None => {
+                        // Suppress tags-loading spinner while a pull is in progress —
+                        // the progress bar already communicates status.
+                        let is_pulling = matches!(model.status, ModelStatus::Pulling { .. });
+                        if has_current || (model.tags_loading && !is_pulling) {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if has_current {
+                                    let vram_gb = parse_size_hint_gb(&model.size_hint)
+                                        .or_else(|| ollama::estimate_vram_gb(current_tag));
+                                    let too_large = gpu_info.as_ref().map_or(false, |g| {
+                                        vram_gb.map_or(false, |v| g.too_large(v))
+                                    });
+                                    let is_downloaded =
+                                        matches!(model.status, ModelStatus::Available);
+                                    let resp = if is_downloaded {
+                                        pill_selected(ui, current_tag, too_large)
+                                    } else {
+                                        pill(ui, current_tag, too_large)
+                                    };
+                                    if too_large {
+                                        resp.on_hover_text(
+                                            "Too large for GPU — will run on CPU (very slow)",
+                                        );
+                                    } else if let Some(gb) = vram_gb {
+                                        resp.on_hover_text(format!(
+                                            "~{gb:.1} GB VRAM — current size"
+                                        ));
+                                    }
+                                }
+                                if model.tags_loading && !is_pulling {
+                                    ui.add(egui::Spinner::new().size(10.0));
+                                }
+                            });
+                        }
+                    }
+                    Some(tags) => {
+                        // Tags loaded — iterate in sorted order; current tag shown as selected.
+                        // When configured without an explicit tag (current_tag == "latest") and
+                        // there is exactly one size available, treat that size as the current one
+                        // because :latest is an alias for it.
+                        let effective_current = if current_tag == "latest" {
+                            let non_latest: Vec<&String> =
+                                tags.iter().filter(|t| t.as_str() != "latest").collect();
+                            if non_latest.len() == 1 {
+                                non_latest[0].as_str()
+                            } else {
+                                current_tag
+                            }
+                        } else {
+                            current_tag
+                        };
+
+                        let has_any = !tags.is_empty() || has_current;
+                        if has_any {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let mut current_shown = false;
+                                for tag in tags.iter().take(12) {
+                                    if tag == "latest" {
+                                        continue;
+                                    }
+                                    let vram_gb = ollama::estimate_vram_gb(tag);
+                                    let too_large = gpu_info.as_ref().map_or(false, |g| {
+                                        vram_gb.map_or(false, |v| g.too_large(v))
+                                    });
+
+                                    if tag == effective_current {
+                                        current_shown = true;
+                                        let is_downloaded =
+                                            matches!(model.status, ModelStatus::Available);
+                                        let resp = if is_downloaded {
+                                            pill_selected(ui, tag, too_large)
+                                        } else {
+                                            pill(ui, tag, too_large)
+                                        };
+                                        if too_large {
+                                            resp.on_hover_text(
+                                                "Too large for GPU — will run on CPU (very slow)",
+                                            );
+                                        } else if let Some(gb) = vram_gb {
+                                            resp.on_hover_text(format!(
+                                                "~{gb:.1} GB VRAM — current size"
+                                            ));
+                                        }
+                                    } else {
+                                        let (resp, clicked) = pill_button(ui, tag, too_large);
+                                        if too_large {
+                                            resp.on_hover_text(format!(
+                                                "~{:.1} GB — too large for GPU, will run on CPU. \
+                                                 Click to switch.",
+                                                vram_gb.unwrap_or(0.0)
+                                            ));
+                                        } else if let Some(gb) = vram_gb {
+                                            resp.on_hover_text(format!(
+                                                "~{gb:.1} GB VRAM — click to switch to this size"
+                                            ));
+                                        } else {
+                                            resp.on_hover_text("Click to switch to this size");
+                                        }
+                                        if clicked {
+                                            self.state.lock().unwrap().pending_switch = Some((
+                                                model.name.clone(),
+                                                model.ollama_model.clone(),
+                                                format!("{}:{}", family, tag),
+                                            ));
+                                        }
+                                    }
+                                }
+                                // If current_tag wasn't in the fetched list, append it
+                                if !current_shown && has_current {
+                                    let vram_gb = parse_size_hint_gb(&model.size_hint)
+                                        .or_else(|| ollama::estimate_vram_gb(current_tag));
+                                    let too_large = gpu_info.as_ref().map_or(false, |g| {
+                                        vram_gb.map_or(false, |v| g.too_large(v))
+                                    });
+                                    let is_downloaded =
+                                        matches!(model.status, ModelStatus::Available);
+                                    let resp = if is_downloaded {
+                                        pill_selected(ui, current_tag, too_large)
+                                    } else {
+                                        pill(ui, current_tag, too_large)
+                                    };
+                                    if too_large {
+                                        resp.on_hover_text(
+                                            "Too large for GPU — will run on CPU (very slow)",
+                                        );
+                                    } else if let Some(gb) = vram_gb {
+                                        resp.on_hover_text(format!(
+                                            "~{gb:.1} GB VRAM — current size"
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+
+            // ── Row 4: download progress ───────────────────────────────────
+            if let ModelStatus::Pulling { fraction, text } = &model.status {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new(*fraction)
+                        .desired_width(ui.available_width())
+                        .animate(true),
+                );
+                ui.label(RichText::new(text).small().weak());
+            }
+        }); }); // group + push_id
+    }
+
+    // ── Background-thread launchers ─────────────────────────────────────────
+
+    fn do_start(&self, ctx: egui::Context) {
+        let state = Arc::clone(&self.state);
+        let cfg_fallback = self.config.clone();
+        state.lock().unwrap().litellm_starting = true;
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let cfg = AppConfig::load(&config_path()).unwrap_or(cfg_fallback);
+            let result = process::start(&cfg, false);
+            let mut s = state.lock().unwrap();
+            s.litellm_starting = false;
+            if let Err(e) = result {
+                s.setup_log.push(format!("Start error: {e}"));
+            }
+            drop(s);
+            ctx.request_repaint();
+        });
+    }
+
+    fn do_stop(&self, ctx: egui::Context) {
+        let state = Arc::clone(&self.state);
+        state.lock().unwrap().litellm_stopping = true;
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let _ = process::stop();
+            state.lock().unwrap().litellm_stopping = false;
+            ctx.request_repaint();
+        });
+    }
+
+    fn do_restart(&self, ctx: egui::Context) {
+        let state = Arc::clone(&self.state);
+        let cfg_fallback = self.config.clone();
+        state.lock().unwrap().litellm_stopping = true;
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let cfg = AppConfig::load(&config_path()).unwrap_or(cfg_fallback);
+            let _ = process::restart(&cfg);
+            state.lock().unwrap().litellm_stopping = false;
+            ctx.request_repaint();
+        });
+    }
+
+    fn do_setup(&self, ctx: egui::Context) {
+        let state = Arc::clone(&self.state);
+        {
+            let mut s = state.lock().unwrap();
+            s.setup_in_progress = true;
+            s.setup_log.clear();
+            s.setup_log.push("Starting setup…".to_string());
+        }
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let state_log = Arc::clone(&state);
+            let ctx_log = ctx.clone();
+            let result = setup::run_setup_logged(false, move |msg: &str| {
+                state_log.lock().unwrap().setup_log.push(msg.to_string());
+                ctx_log.request_repaint();
+            });
+            let mut s = state.lock().unwrap();
+            s.setup_in_progress = false;
+            s.setup_ready = setup::is_ready();
+            if let Err(e) = result {
+                s.setup_log.push(format!("Setup failed: {e}"));
+            } else {
+                s.setup_log
+                    .push("Setup complete — you can now start LiteLLM.".to_string());
+            }
+            drop(s);
+            ctx.request_repaint();
+        });
+    }
+
+    fn do_delete(&self, ctx: egui::Context, model: &ModelUiState) {
+        let state = Arc::clone(&self.state);
+        let model_name = model.name.clone();
+        let ollama_tag = model.ollama_model.clone();
+        let ollama_base = model.ollama_base.clone();
+
+        // Check if currently loaded in VRAM
+        let is_loaded = self.state.lock().unwrap().ollama_loaded.iter()
+            .any(|l| ollama::tag_matches(&l.name, &ollama_tag));
+
+        {
+            let mut s = state.lock().unwrap();
+            if let Some(m) = s.models.iter_mut().find(|m| m.name == model_name) {
+                m.status = ModelStatus::Deleting;
+            }
+        }
+        ctx.request_repaint();
+
+        thread::spawn(move || {
+            // Evict from GPU before deleting
+            if is_loaded {
+                let _ = ollama::unload_model(&ollama_base, &ollama_tag);
+                thread::sleep(Duration::from_millis(800));
+            }
+
+            let result = ollama::delete_model(&ollama_base, &ollama_tag);
+            let mut s = state.lock().unwrap();
+            if let Some(m) = s.models.iter_mut().find(|m| m.name == model_name) {
+                m.status = match result {
+                    Ok(()) => ModelStatus::NotFound,
+                    Err(e) => ModelStatus::PullError(format!("Delete failed: {e}")),
+                };
+            }
+            drop(s);
+            ctx.request_repaint();
+        });
+    }
+
+    fn do_pull(&self, ctx: egui::Context, model: &ModelUiState) {
+        self.do_pull_spec(
+            ctx,
+            model.name.clone(),
+            model.ollama_model.clone(),
+            model.ollama_base.clone(),
+        );
+    }
+
+    fn do_pull_spec(
+        &self,
+        ctx: egui::Context,
+        model_name: String,
+        ollama_tag: String,
+        ollama_base: String,
+    ) {
+        let state = Arc::clone(&self.state);
+        {
+            let mut s = state.lock().unwrap();
+            if let Some(m) = s.models.iter_mut().find(|m| m.name == model_name) {
+                m.status = ModelStatus::Pulling {
+                    fraction: 0.0,
+                    text: "Preparing…".to_string(),
+                };
+            }
+        }
+        ctx.request_repaint();
+
+        thread::spawn(move || {
+            let name_cb = model_name.clone();
+            let state_cb = Arc::clone(&state);
+            let ctx_cb = ctx.clone();
+
+            let result = ollama::pull_model(&ollama_base, &ollama_tag, move |frac, text| {
+                let mut s = state_cb.lock().unwrap();
+                if let Some(m) = s.models.iter_mut().find(|m| m.name == name_cb) {
+                    m.status = ModelStatus::Pulling {
+                        fraction: frac,
+                        text: text.to_string(),
+                    };
+                }
+                drop(s);
+                ctx_cb.request_repaint();
+            });
+
+            let mut s = state.lock().unwrap();
+            if let Some(m) = s.models.iter_mut().find(|m| m.name == model_name) {
+                m.status = match result {
+                    Ok(()) => ModelStatus::Available,
+                    Err(e) => ModelStatus::PullError(e.to_string()),
+                };
+            }
+            drop(s);
+            ctx.request_repaint();
+        });
+    }
+
+    fn do_add_model(&mut self, ctx: egui::Context, model_name: String, tag: String) {
+        let ollama_tag = format!("{}:{}", model_name, tag);
+        if already_configured(&self.config, &ollama_tag) {
+            return;
+        }
+
+        let display_name = if !self.config.models.iter().any(|m| m.name == model_name) {
+            model_name.clone()
+        } else {
+            format!("{}-{}", model_name, tag)
+        };
+
+        self.config.models.push(ModelConfig {
+            name: display_name.clone(),
+            ollama_model: ollama_tag.clone(),
+            ollama_base: OLLAMA_DEFAULT_BASE.to_string(),
+            description: String::new(),
+            size_hint: String::new(),
+        });
+        if let Err(e) = self.config.save(&config_path()) {
+            eprintln!("Failed to save config: {e}");
+            return;
+        }
+
+        {
+            let mut s = self.state.lock().unwrap();
+            s.models.push(ModelUiState {
+                name: display_name.clone(),
+                ollama_model: ollama_tag.clone(),
+                description: String::new(),
+                ollama_base: OLLAMA_DEFAULT_BASE.to_string(),
+                size_hint: String::new(),
+                status: ModelStatus::Pulling {
+                    fraction: 0.0,
+                    text: "Preparing…".to_string(),
+                },
+                available_tags: None,
+                tags_loading: true,
+            });
+        }
+
+        self.do_pull_spec(ctx.clone(), display_name.clone(), ollama_tag, OLLAMA_DEFAULT_BASE.to_string());
+
+        // Fetch tags for the new model in the background so size pills appear
+        // after the download finishes without requiring a restart.
+        {
+            let state2 = Arc::clone(&self.state);
+            let ctx2 = ctx.clone();
+            let family = model_name.clone();
+            let dname = display_name.clone();
+            thread::spawn(move || {
+                let tags = ollama::list_registry_tags(&family).unwrap_or_default();
+                let description = ollama::fetch_model_description(&family).unwrap_or_default();
+                let mut s = state2.lock().unwrap();
+                if let Some(m) = s.models.iter_mut().find(|m| m.name == dname) {
+                    m.available_tags = Some(tags);
+                    m.tags_loading = false;
+                    if m.description.is_empty() && !description.is_empty() {
+                        m.description = description;
+                    }
+                }
+                drop(s);
+                ctx2.request_repaint();
+            });
+        }
+
+        let is_running = self.state.lock().unwrap().litellm_pid_alive;
+        if is_running {
+            self.do_restart(ctx);
+        }
+    }
+
+    fn do_switch_size(
+        &mut self,
+        ctx: egui::Context,
+        display_name: String,
+        old_ollama_model: String,
+        new_ollama_model: String,
+    ) {
+        // Update config
+        if let Some(m) = self.config.models.iter_mut().find(|m| m.name == display_name) {
+            m.ollama_model = new_ollama_model.clone();
+            m.size_hint = String::new();
+        }
+        let _ = self.config.save(&config_path());
+
+        // Update GuiState
+        {
+            let mut s = self.state.lock().unwrap();
+            if let Some(m) = s.models.iter_mut().find(|m| m.name == display_name) {
+                m.ollama_model = new_ollama_model.clone();
+                m.size_hint = String::new();
+                m.status = ModelStatus::Pulling {
+                    fraction: 0.0,
+                    text: "Switching size…".to_string(),
+                };
+            }
+        }
+        ctx.request_repaint();
+
+        let is_loaded = self.state.lock().unwrap().ollama_loaded.iter()
+            .any(|l| ollama::tag_matches(&l.name, &old_ollama_model));
+
+        let ollama_base = self.state.lock().unwrap().models.iter()
+            .find(|m| m.name == display_name)
+            .map(|m| m.ollama_base.clone())
+            .unwrap_or_else(|| OLLAMA_DEFAULT_BASE.to_string());
+
+        let state = Arc::clone(&self.state);
+        let name = display_name.clone();
+        let new_model = new_ollama_model.clone();
+        let ctx_for_restart = ctx.clone();
+
+        thread::spawn(move || {
+            // 1. Evict old model if loaded
+            if is_loaded {
+                let _ = ollama::unload_model(&ollama_base, &old_ollama_model);
+                thread::sleep(Duration::from_millis(800));
+            }
+
+            // 2. Delete old model (ignore error if not downloaded)
+            let _ = ollama::delete_model(&ollama_base, &old_ollama_model);
+
+            // 3. Pull the new size
+            let name_cb = name.clone();
+            let state_cb = Arc::clone(&state);
+            let ctx_cb = ctx.clone();
+
+            let result = ollama::pull_model(&ollama_base, &new_model, move |frac, text| {
+                let mut s = state_cb.lock().unwrap();
+                if let Some(m) = s.models.iter_mut().find(|m| m.name == name_cb) {
+                    m.status = ModelStatus::Pulling {
+                        fraction: frac,
+                        text: text.to_string(),
+                    };
+                }
+                drop(s);
+                ctx_cb.request_repaint();
+            });
+
+            let mut s = state.lock().unwrap();
+            if let Some(m) = s.models.iter_mut().find(|m| m.name == name) {
+                m.status = match result {
+                    Ok(()) => ModelStatus::Available,
+                    Err(e) => ModelStatus::PullError(e.to_string()),
+                };
+            }
+            drop(s);
+            ctx.request_repaint();
+        });
+
+        // Restart LiteLLM so the config change propagates
+        let is_running = self.state.lock().unwrap().litellm_pid_alive;
+        if is_running {
+            self.do_restart(ctx_for_restart);
+        }
+    }
+
+    fn draw_mcp_section(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new(RichText::new("MCP Servers").size(16.0).strong())
+            .default_open(!self.config.mcp_servers.is_empty())
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+
+                // List existing servers
+                let servers: Vec<crate::config::McpServerConfig> = self.config.mcp_servers.clone();
+                if servers.is_empty() {
+                    ui.label(RichText::new("No MCP servers configured.").weak().small());
+                } else {
+                    for server in &servers {
+                        ui.push_id(&server.name, |ui| {
+                            ui.group(|ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&server.name).strong());
+                                    if let Some(url) = &server.url {
+                                        ui.label(RichText::new(format!("HTTP  {url}")).monospace().small().weak());
+                                    } else if let Some(cmd) = &server.command {
+                                        let args_str = server.args.join(" ");
+                                        ui.label(
+                                            RichText::new(format!("stdio  {cmd}  {args_str}"))
+                                                .monospace()
+                                                .small()
+                                                .weak(),
+                                        );
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Remove").clicked() {
+                                            self.state.lock().unwrap().pending_remove_mcp =
+                                                Some(server.name.clone());
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Add-server form
+                ui.label(RichText::new("Add MCP Server").strong().small());
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.mcp_new_name)
+                            .hint_text("e.g. sharepoint")
+                            .desired_width(180.0),
+                    );
+                    ui.add_space(12.0);
+                    ui.label("Transport:");
+                    ui.selectable_value(&mut self.mcp_new_transport, McpTransport::Http, "HTTP");
+                    ui.selectable_value(&mut self.mcp_new_transport, McpTransport::Stdio, "stdio");
+                });
+
+                ui.add_space(4.0);
+
+                match self.mcp_new_transport {
+                    McpTransport::Http => {
+                        ui.horizontal(|ui| {
+                            ui.label("URL:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mcp_new_url)
+                                    .hint_text("http://localhost:8080/mcp")
+                                    .desired_width(320.0)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                        });
+                    }
+                    McpTransport::Stdio => {
+                        ui.horizontal(|ui| {
+                            ui.label("Command:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mcp_new_command)
+                                    .hint_text("/usr/local/bin/my-mcp-server")
+                                    .desired_width(280.0)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Args:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mcp_new_args)
+                                    .hint_text("--root /home/user  (space-separated)")
+                                    .desired_width(280.0)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                        });
+                    }
+                }
+
+                ui.add_space(6.0);
+
+                let can_add = !self.mcp_new_name.trim().is_empty()
+                    && match self.mcp_new_transport {
+                        McpTransport::Http => !self.mcp_new_url.trim().is_empty(),
+                        McpTransport::Stdio => !self.mcp_new_command.trim().is_empty(),
+                    };
+
+                if ui.add_enabled(can_add, egui::Button::new("Add Server")).clicked() {
+                    let name = self.mcp_new_name.trim().to_string();
+                    if self.config.mcp_servers.iter().any(|m| m.name == name) {
+                        self.mcp_add_error = Some(format!("Server '{name}' already exists."));
+                    } else {
+                        let server = match self.mcp_new_transport {
+                            McpTransport::Http => McpServerConfig {
+                                name: name.clone(),
+                                url: Some(self.mcp_new_url.trim().to_string()),
+                                command: None,
+                                args: vec![],
+                                env: std::collections::HashMap::new(),
+                            },
+                            McpTransport::Stdio => McpServerConfig {
+                                name: name.clone(),
+                                url: None,
+                                command: Some(self.mcp_new_command.trim().to_string()),
+                                args: self.mcp_new_args
+                                    .split_whitespace()
+                                    .map(|s| s.to_string())
+                                    .collect(),
+                                env: std::collections::HashMap::new(),
+                            },
+                        };
+                        self.do_add_mcp_server(name, server);
+                        self.mcp_new_name.clear();
+                        self.mcp_new_url.clear();
+                        self.mcp_new_command.clear();
+                        self.mcp_new_args.clear();
+                        self.mcp_add_error = None;
+                    }
+                }
+
+                if let Some(err) = &self.mcp_add_error {
+                    ui.add_space(4.0);
+                    ui.colored_label(Color32::LIGHT_RED, err);
+                }
+            });
+    }
+
+    fn do_add_mcp_server(&mut self, _name: String, server: McpServerConfig) {
+        self.config.mcp_servers.push(server);
+        if let Err(e) = self.config.save(&config_path()) {
+            eprintln!("Failed to save config: {e}");
+        }
+    }
+
+    fn do_remove_mcp_server(&mut self, name: String) {
+        self.config.mcp_servers.retain(|m| m.name != name);
+        if let Err(e) = self.config.save(&config_path()) {
+            eprintln!("Failed to save config: {e}");
+        }
+    }
+
+    fn do_remove_model(&mut self, name: String) {
+        self.config.models.retain(|m| m.name != name);
+        let _ = self.config.save(&config_path());
+        let mut s = self.state.lock().unwrap();
+        s.models.retain(|m| m.name != name);
+    }
+
+    fn do_unload(&self, ctx: egui::Context, ollama_model: String) {
+        let ollama_base = self.state.lock().unwrap().models.iter()
+            .find(|m| m.ollama_model == ollama_model)
+            .map(|m| m.ollama_base.clone())
+            .unwrap_or_else(|| OLLAMA_DEFAULT_BASE.to_string());
+
+        thread::spawn(move || {
+            let _ = ollama::unload_model(&ollama_base, &ollama_model);
+            ctx.request_repaint();
+        });
+    }
+
+    fn do_search_bg(&self, ctx: egui::Context, query: String) {
+        let state = Arc::clone(&self.state);
+        {
+            let mut s = state.lock().unwrap();
+            s.search_busy = true;
+            s.search_error = None;
+            s.search_results.clear();
+        }
+        ctx.request_repaint();
+
+        thread::spawn(move || {
+            match ollama::search_registry(&query) {
+                Ok(models) => {
+                    let entries: Vec<SearchResultEntry> = models
+                        .into_iter()
+                        .take(8)
+                        .map(|m| SearchResultEntry {
+                            model: m,
+                            tags: None,
+                            tags_loading: true,
+                            registry_available: None,
+                        })
+                        .collect();
+                    let count = entries.len();
+                    {
+                        let mut s = state.lock().unwrap();
+                        s.search_results = entries;
+                        s.search_busy = false;
+                    }
+                    ctx.request_repaint();
+                    fetch_tags_parallel(&state, &ctx, count, FetchTarget::Search);
+                }
+                Err(e) => {
+                    let mut s = state.lock().unwrap();
+                    s.search_busy = false;
+                    s.search_error = Some(e.to_string());
+                    drop(s);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tag parallel fetch
+// ---------------------------------------------------------------------------
+
+enum FetchTarget {
+    Search,
+    Popular,
+}
+
+fn fetch_tags_parallel(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context, count: usize, target: FetchTarget) {
+    let popular = matches!(target, FetchTarget::Popular);
+    for idx in 0..count {
+        let state2 = Arc::clone(state);
+        let ctx2 = ctx.clone();
+        let model_name = {
+            let s = state.lock().unwrap();
+            let list = if popular { &s.popular_results } else { &s.search_results };
+            list.get(idx).map(|e| e.model.name.clone()).unwrap_or_default()
+        };
+        thread::spawn(move || {
+            let tags = ollama::list_registry_tags(&model_name).unwrap_or_default();
+            let description = ollama::fetch_model_description(&model_name).unwrap_or_default();
+            // If tags page returned nothing, verify the manifest exists in the registry.
+            // Tags-page scraping fails for JS-rendered pages; the manifest check is authoritative.
+            let available = if tags.is_empty() {
+                ollama::check_registry_available(&model_name)
+            } else {
+                Some(true)
+            };
+            let mut s = state2.lock().unwrap();
+            let list = if popular {
+                &mut s.popular_results
+            } else {
+                &mut s.search_results
+            };
+            if let Some(entry) = list.get_mut(idx) {
+                if entry.model.name == model_name {
+                    entry.tags = Some(tags);
+                    entry.tags_loading = false;
+                    entry.registry_available = available;
+                    if !description.is_empty() {
+                        entry.model.description = description;
+                    }
+                }
+            }
+            drop(s);
+            ctx2.request_repaint();
+        });
+    }
+}
+
+fn start_popular_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
+    let gpu_total_mb = state.lock().unwrap().gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(0);
+    thread::spawn(move || {
+        let models = ollama::list_popular_families(gpu_total_mb).unwrap_or_default();
+        let entries: Vec<SearchResultEntry> = models
+            .into_iter()
+            .map(|m| SearchResultEntry { model: m, tags: None, tags_loading: true, registry_available: None })
+            .collect();
+        let count = entries.len();
+        {
+            let mut s = state.lock().unwrap();
+            s.popular_results = entries;
+            // Mark loaded immediately so cards render (with tag-spinners) right away
+            s.popular_loaded = true;
+        }
+        ctx.request_repaint();
+        // Fetch tags in parallel fire-and-forget threads; each repaints when done
+        fetch_tags_parallel(&state, &ctx, count, FetchTarget::Popular);
+    });
+}
+
+/// Fetch available registry tags for each configured model in the background.
+fn start_model_tags_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
+    let model_info: Vec<(usize, String)> = {
+        let s = state.lock().unwrap();
+        s.models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let family = m.ollama_model.split(':').next().unwrap_or(&m.name).to_string();
+                (i, family)
+            })
+            .collect()
+    };
+
+    for (idx, family) in model_info {
+        let state2 = Arc::clone(&state);
+        let ctx2 = ctx.clone();
+        thread::spawn(move || {
+            let tags = ollama::list_registry_tags(&family).unwrap_or_default();
+            let description = ollama::fetch_model_description(&family).unwrap_or_default();
+            let mut s = state2.lock().unwrap();
+            if let Some(m) = s.models.get_mut(idx) {
+                m.available_tags = Some(tags);
+                m.tags_loading = false;
+                if m.description.is_empty() && !description.is_empty() {
+                    m.description = description;
+                }
+            }
+            drop(s);
+            ctx2.request_repaint();
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU usage polling (Linux: /proc/stat delta; other platforms: 0)
+// ---------------------------------------------------------------------------
+
+fn read_cpu_stat() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/stat") {
+            if let Some(line) = text.lines().next() {
+                let nums: Vec<u64> = line
+                    .split_whitespace()
+                    .skip(1)
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                if nums.len() >= 4 {
+                    let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+                    let total: u64 = nums.iter().sum();
+                    return (idle, total);
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Background status polling
+// ---------------------------------------------------------------------------
+
+fn start_status_polling(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
+    thread::spawn(move || loop {
+        poll_once(&state, &ctx);
+        thread::sleep(Duration::from_secs(4));
+    });
+}
+
+fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context) {
+    let (proxy_url, ollama_base) = {
+        let s = state.lock().unwrap();
+        (
+            format!("http://{}:{}", s.proxy_host, s.proxy_port),
+            s.models
+                .first()
+                .map(|m| m.ollama_base.clone())
+                .unwrap_or_else(|| OLLAMA_DEFAULT_BASE.to_string()),
+        )
+    };
+
+    let pid_alive = {
+        use crate::config::pid_file_path;
+        std::fs::read_to_string(pid_file_path())
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(process_alive)
+            .unwrap_or(false)
+    };
+    let api_ok = health::check_once(&proxy_url).unwrap_or(false);
+
+    let ollama_ok = ollama::is_online(&ollama_base);
+    let local_models = if ollama_ok {
+        ollama::list_local_models(&ollama_base).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let loaded_models = if ollama_ok {
+        ollama::list_loaded_models(&ollama_base).unwrap_or_default()
+    } else {
+        vec![]
+    };
+
+    let gpu_info = gpu::detect();
+
+    // CPU delta
+    let (cpu_idle, cpu_total) = read_cpu_stat();
+
+    let mut s = state.lock().unwrap();
+    s.litellm_pid_alive = pid_alive;
+    s.litellm_api_ok = api_ok;
+    s.ollama_online = ollama_ok;
+    s.ollama_loaded = loaded_models;
+    if gpu_info.is_some() {
+        s.gpu_info = gpu_info;
+    }
+
+    // CPU usage from delta
+    let d_idle = cpu_idle.saturating_sub(s.prev_cpu_idle);
+    let d_total = cpu_total.saturating_sub(s.prev_cpu_total);
+    if d_total > 0 {
+        s.cpu_usage = 1.0 - d_idle as f32 / d_total as f32;
+    }
+    s.prev_cpu_idle = cpu_idle;
+    s.prev_cpu_total = cpu_total;
+
+    for m in s.models.iter_mut() {
+        if matches!(m.status, ModelStatus::Pulling { .. } | ModelStatus::Deleting) {
+            continue;
+        }
+        m.status = if ollama_ok {
+            if local_models
+                .iter()
+                .any(|n| ollama::tag_matches(n, &m.ollama_model))
+            {
+                ModelStatus::Available
+            } else {
+                ModelStatus::NotFound
+            }
+        } else {
+            ModelStatus::Unknown
+        };
+    }
+    drop(s);
+    ctx.request_repaint();
+}
