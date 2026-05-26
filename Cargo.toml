@@ -2,7 +2,10 @@
 name = "llm-manager"
 version = "0.1.0"
 edition = "2021"
-description = "Standalone manager for LiteLLM with bundled Python environment"
+description = "Native desktop manager for LiteLLM + Ollama — GPU-aware model browser, proxy lifecycle, and MCP server configuration in one binary"
+authors = ["jlbrian7 <jlbrian7@gmail.com>"]
+license = "Apache-2.0"
+readme = "README.md"
 
 [[bin]]
 name = "llm-manager"

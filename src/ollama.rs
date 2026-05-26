@@ -372,6 +372,152 @@ fn decode_html_entities(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
+// ---------------------------------------------------------------------------
+// HuggingFace Hub
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct HfModel {
+    pub model_id: String,  // "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"
+    pub downloads: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HfFile {
+    pub rfilename: String, // "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf"
+    pub size_bytes: u64,
+}
+
+impl HfFile {
+    pub fn size_gb(&self) -> f32 {
+        self.size_bytes as f32 / (1024.0 * 1024.0 * 1024.0)
+    }
+
+    pub fn quant_label(&self) -> String {
+        extract_quant_label(&self.rfilename)
+    }
+}
+
+/// Extract the quantization label from a GGUF filename.
+/// "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf" → "Q4_K_M"
+pub fn extract_quant_label(filename: &str) -> String {
+    let stem = filename.trim_end_matches(".gguf");
+    let upper = stem.to_uppercase();
+    for q in &[
+        "Q2_K_L", "Q3_K_XL", "Q3_K_L", "Q3_K_M", "Q3_K_S",
+        "Q4_K_XL", "Q4_K_L", "Q4_K_M", "Q4_K_S", "Q4_0", "Q4_1",
+        "Q5_K_M", "Q5_K_S", "Q5_0", "Q5_1",
+        "Q6_K_L", "Q6_K", "Q8_0",
+        "IQ1_S", "IQ1_M", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS",
+        "IQ3_M", "IQ3_S", "IQ3_XS", "IQ3_XXS", "IQ4_NL", "IQ4_XS",
+        "BF16", "F16", "FP16",
+    ] {
+        if upper.contains(q) {
+            return q.to_string();
+        }
+    }
+    stem.rsplit('-').next().unwrap_or(stem).to_string()
+}
+
+/// Search HuggingFace Hub for GGUF models matching `query`, sorted by downloads.
+pub fn search_hf_gguf(query: &str) -> Result<Vec<HfModel>> {
+    if query.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let json: serde_json::Value = client(15)
+        .get("https://huggingface.co/api/models")
+        .query(&[
+            ("search", query.trim()),
+            ("filter", "gguf"),
+            ("sort", "downloads"),
+            ("limit", "20"),
+            ("full", "false"),
+        ])
+        .send()?
+        .json()?;
+    parse_hf_models(&json)
+}
+
+/// Fetch the most-downloaded GGUF models from HuggingFace Hub.
+pub fn list_hf_popular_gguf() -> Result<Vec<HfModel>> {
+    let json: serde_json::Value = client(15)
+        .get("https://huggingface.co/api/models")
+        .query(&[
+            ("filter", "gguf"),
+            ("sort", "downloads"),
+            ("limit", "30"),
+            ("full", "false"),
+        ])
+        .send()?
+        .json()?;
+    parse_hf_models(&json)
+}
+
+fn parse_hf_models(json: &serde_json::Value) -> Result<Vec<HfModel>> {
+    let arr = json.as_array().cloned().unwrap_or_default();
+    Ok(arr
+        .into_iter()
+        .filter_map(|v| {
+            let model_id = v.get("id")
+                .or_else(|| v.get("modelId"))
+                .and_then(|n| n.as_str())?
+                .to_string();
+            let downloads = v.get("downloads").and_then(|d| d.as_u64()).unwrap_or(0);
+            Some(HfModel { model_id, downloads })
+        })
+        .collect())
+}
+
+/// List GGUF files in a HuggingFace repository, sorted by size ascending.
+pub fn list_hf_repo_files(model_id: &str) -> Result<Vec<HfFile>> {
+    let json: serde_json::Value = client(15)
+        .get(format!("https://huggingface.co/api/models/{}", model_id))
+        .query(&[("blobs", "true")])
+        .send()?
+        .json()?;
+
+    let siblings = json
+        .get("siblings")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut files: Vec<HfFile> = siblings
+        .iter()
+        .filter_map(|s| {
+            let name = s.get("rfilename")?.as_str()?;
+            if !name.ends_with(".gguf") {
+                return None;
+            }
+            let size = s.get("size").and_then(|sz| sz.as_u64()).unwrap_or(0);
+            Some(HfFile { rfilename: name.to_string(), size_bytes: size })
+        })
+        .collect();
+
+    files.sort_by_key(|f| f.size_bytes);
+    Ok(files)
+}
+
+/// Shorten a HF model_id to a display-friendly name.
+/// "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF" → "Meta-Llama-3.1-8B-Instruct"
+pub fn hf_short_name(model_id: &str) -> String {
+    let repo = model_id.splitn(2, '/').nth(1).unwrap_or(model_id);
+    repo.trim_end_matches("-GGUF")
+        .trim_end_matches("-gguf")
+        .to_string()
+}
+
+/// Format a download count for display: 1_234_567 → "1.2M", 45_000 → "45K".
+pub fn format_downloads(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.0}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 /// "qwen3-coder:30b" matches "qwen3-coder:30b".
 /// "phi4-mini:latest" matches configured tag "phi4-mini" (no explicit tag → :latest).
 pub fn tag_matches(local: &str, configured: &str) -> bool {

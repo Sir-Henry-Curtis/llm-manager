@@ -315,17 +315,13 @@ fn cmd_config_list_mcp() -> Result<()> {
         println!("No MCP servers configured.");
         return Ok(());
     }
-    println!("{}", "=== MCP Servers ===".bold());
-    for m in &cfg.mcp_servers {
-        if let Some(url) = &m.url {
-            println!("  {:20}  HTTP  {}", m.name.cyan(), url);
-        } else if let Some(cmd) = &m.command {
-            println!(
-                "  {:20}  stdio {} {}",
-                m.name.cyan(),
-                cmd,
-                m.args.join(" ")
-            );
+    println!("{}", "MCP servers:".bold());
+    for s in &cfg.mcp_servers {
+        if let Some(url) = &s.url {
+            println!("  {:20}  http  {}", s.name.cyan(), url);
+        } else if let Some(cmd) = &s.command {
+            let args = s.args.join(" ");
+            println!("  {:20}  stdio  {} {}", s.name.cyan(), cmd, args);
         }
     }
     Ok(())
@@ -338,44 +334,37 @@ fn cmd_config_add_mcp_server(
     args: Option<String>,
 ) -> Result<()> {
     if url.is_none() && command.is_none() {
-        anyhow::bail!("Provide either --url (HTTP server) or --command (stdio server).");
+        anyhow::bail!("Either --url or --command is required.");
     }
     if url.is_some() && command.is_some() {
         anyhow::bail!("--url and --command are mutually exclusive.");
     }
-
     let mut cfg = load_or_default()?;
-    if cfg.mcp_servers.iter().any(|m| m.name == name) {
+    if cfg.mcp_servers.iter().any(|s| s.name == name) {
         anyhow::bail!("MCP server '{}' already exists. Remove it first.", name);
     }
-
-    let parsed_args: Vec<String> = args
-        .unwrap_or_default()
+    let args_vec = args
+        .as_deref()
+        .unwrap_or("")
         .split_whitespace()
-        .map(|s| s.to_string())
+        .map(str::to_string)
         .collect();
-
     cfg.mcp_servers.push(McpServerConfig {
         name: name.clone(),
-        url: url.clone(),
-        command: command.clone(),
-        args: parsed_args,
-        env: std::collections::HashMap::new(),
+        url,
+        command,
+        args: args_vec,
+        env: Default::default(),
     });
     cfg.save(&config_path())?;
-
-    if let Some(u) = &url {
-        println!("{} Added MCP server '{}' (HTTP  {})", "✓".green().bold(), name.cyan(), u);
-    } else if let Some(c) = &command {
-        println!("{} Added MCP server '{}' (stdio  {})", "✓".green().bold(), name.cyan(), c);
-    }
+    println!("{} Added MCP server '{}'.", "✓".green().bold(), name.cyan());
     Ok(())
 }
 
 fn cmd_config_remove_mcp_server(name: String) -> Result<()> {
     let mut cfg = load_or_default()?;
     let before = cfg.mcp_servers.len();
-    cfg.mcp_servers.retain(|m| m.name != name);
+    cfg.mcp_servers.retain(|s| s.name != name);
     if cfg.mcp_servers.len() == before {
         anyhow::bail!("MCP server '{}' not found in config.", name);
     }

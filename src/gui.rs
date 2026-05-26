@@ -44,6 +44,13 @@ pub struct SearchResultEntry {
     pub registry_available: Option<bool>,
 }
 
+#[derive(Debug, Clone)]
+pub struct HfResultEntry {
+    pub model: ollama::HfModel,
+    pub files: Option<Vec<ollama::HfFile>>,
+    pub files_loading: bool,
+}
+
 #[derive(Debug)]
 pub struct GuiState {
     pub litellm_pid_alive: bool,
@@ -80,6 +87,14 @@ pub struct GuiState {
     pub pending_cpu_warning: Option<(String, String)>,    // (model_name, tag) → opens modal
     pub pending_remove: Option<String>,              // display_name → remove from config
     pub pending_remove_mcp: Option<String>,          // mcp server name → remove from config
+    // HuggingFace Hub
+    pub hf_search_query: String,
+    pub hf_search_trigger: bool,
+    pub hf_search_results: Vec<HfResultEntry>,
+    pub hf_search_busy: bool,
+    pub hf_search_error: Option<String>,
+    pub hf_popular: Vec<HfResultEntry>,
+    pub hf_popular_loaded: bool,
 }
 
 impl GuiState {
@@ -129,6 +144,13 @@ impl GuiState {
             pending_cpu_warning: None,
             pending_remove: None,
             pending_remove_mcp: None,
+            hf_search_query: String::new(),
+            hf_search_trigger: false,
+            hf_search_results: Vec::new(),
+            hf_search_busy: false,
+            hf_search_error: None,
+            hf_popular: Vec::new(),
+            hf_popular_loaded: false,
         }
     }
 }
@@ -149,6 +171,7 @@ pub struct LLMManagerApp {
     polling_started: bool,
     popular_fetch_started: bool,
     model_tags_fetch_started: bool,
+    hf_popular_fetch_started: bool,
     db_url: String,
     /// Model pending CPU-only confirmation: (model_name, tag)
     cpu_warning_modal: Option<(String, String)>,
@@ -178,6 +201,7 @@ impl LLMManagerApp {
             polling_started: false,
             popular_fetch_started: false,
             model_tags_fetch_started: false,
+            hf_popular_fetch_started: false,
             db_url,
             cpu_warning_modal: None,
             mcp_new_name: String::new(),
@@ -203,6 +227,10 @@ impl eframe::App for LLMManagerApp {
         if !self.model_tags_fetch_started {
             self.model_tags_fetch_started = true;
             start_model_tags_fetch(Arc::clone(&self.state), ctx.clone());
+        }
+        if !self.hf_popular_fetch_started {
+            self.hf_popular_fetch_started = true;
+            start_hf_popular_fetch(Arc::clone(&self.state), ctx.clone());
         }
 
         ctx.request_repaint_after(Duration::from_secs(3));
@@ -340,9 +368,14 @@ impl eframe::App for LLMManagerApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_min_width(360.0);
+                    let display = if model_name.starts_with("hf.co/") {
+                        ollama::hf_short_name(model_name.trim_start_matches("hf.co/"))
+                    } else {
+                        model_name.clone()
+                    };
                     ui.label(RichText::new(format!(
                         "{}:{} requires more VRAM than your GPU has.",
-                        model_name, tag
+                        display, tag
                     )));
                     ui.add_space(4.0);
                     ui.label(
@@ -822,6 +855,9 @@ impl LLMManagerApp {
         ui.add_space(8.0);
 
         self.draw_popular_section(ui, &gpu_info);
+        ui.add_space(8.0);
+
+        self.draw_hf_section(ui, ctx, &gpu_info);
     }
 
     fn draw_search_section(
@@ -1558,10 +1594,15 @@ impl LLMManagerApp {
             return;
         }
 
-        let display_name = if !self.config.models.iter().any(|m| m.name == model_name) {
-            model_name.clone()
+        let base_name = if model_name.starts_with("hf.co/") {
+            ollama::hf_short_name(model_name.trim_start_matches("hf.co/"))
         } else {
-            format!("{}-{}", model_name, tag)
+            model_name.clone()
+        };
+        let display_name = if !self.config.models.iter().any(|m| m.name == base_name) {
+            base_name
+        } else {
+            format!("{}-{}", base_name, tag)
         };
 
         self.config.models.push(ModelConfig {
@@ -1890,6 +1931,304 @@ impl LLMManagerApp {
         });
     }
 
+    // ── HuggingFace Hub ─────────────────────────────────────────────────────
+
+    fn draw_hf_section(
+        &self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        gpu_info: &Option<gpu::GpuInfo>,
+    ) {
+        let gpu_total_mb = gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(u64::MAX);
+
+        let (busy, error, search_results, popular, popular_loaded) = {
+            let s = self.state.lock().unwrap();
+            (
+                s.hf_search_busy,
+                s.hf_search_error.clone(),
+                s.hf_search_results.clone(),
+                s.hf_popular.clone(),
+                s.hf_popular_loaded,
+            )
+        };
+
+        egui::CollapsingHeader::new(
+            RichText::new("HuggingFace Hub  (GGUF)").strong().small(),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+
+            // ── Search bar ──────────────────────────────────────────────────
+            {
+                let mut s = self.state.lock().unwrap();
+                ui.horizontal(|ui| {
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut s.hf_search_query)
+                            .hint_text("e.g. llama, qwen, mistral…")
+                            .desired_width(240.0),
+                    );
+                    let enter = te.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let clicked = ui
+                        .add_enabled(
+                            !busy && !s.hf_search_query.is_empty(),
+                            egui::Button::new("Search HF"),
+                        )
+                        .clicked();
+                    if (enter || clicked) && !s.hf_search_query.is_empty() {
+                        s.hf_search_trigger = true;
+                    }
+                    if busy {
+                        ui.add(egui::Spinner::new());
+                    }
+                });
+            }
+
+            let trigger = {
+                let mut s = self.state.lock().unwrap();
+                let t = s.hf_search_trigger;
+                s.hf_search_trigger = false;
+                t
+            };
+            if trigger {
+                let q = self.state.lock().unwrap().hf_search_query.clone();
+                self.do_hf_search_bg(ctx.clone(), q);
+            }
+
+            if let Some(err) = &error {
+                ui.colored_label(Color32::LIGHT_RED, format!("Search failed: {err}"));
+            }
+
+            if !search_results.is_empty() {
+                ui.add_space(4.0);
+                for entry in &search_results {
+                    self.draw_hf_card(ui, entry, gpu_info);
+                    ui.add_space(4.0);
+                }
+                ui.separator();
+                ui.add_space(4.0);
+            }
+
+            // ── Popular GGUF models ──────────────────────────────────────────
+            ui.label(
+                RichText::new("Popular GGUF models that fit your GPU")
+                    .small()
+                    .weak(),
+            );
+            ui.add_space(4.0);
+
+            if popular.is_empty() && !popular_loaded {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label(RichText::new("Loading…").small().weak());
+                });
+                return;
+            }
+
+            let fitting: Vec<&HfResultEntry> = popular
+                .iter()
+                .filter(|e| {
+                    let prefix = format!("hf.co/{}", e.model.model_id);
+                    if self.config.models.iter().any(|m| m.ollama_model.starts_with(&prefix)) {
+                        return false;
+                    }
+                    match &e.files {
+                        Some(files) if !files.is_empty() => files
+                            .iter()
+                            .any(|f| (f.size_gb() * 1024.0) as u64 <= gpu_total_mb),
+                        Some(_) => false, // files loaded but none fit
+                        None => true,     // still loading
+                    }
+                })
+                .take(8)
+                .collect();
+
+            for entry in fitting {
+                self.draw_hf_card(ui, entry, gpu_info);
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    fn draw_hf_card(
+        &self,
+        ui: &mut egui::Ui,
+        entry: &HfResultEntry,
+        gpu_info: &Option<gpu::GpuInfo>,
+    ) {
+        let gpu_total_mb = gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(u64::MAX);
+        let hf_prefix = format!("hf.co/{}", entry.model.model_id);
+        let short_name = ollama::hf_short_name(&entry.model.model_id);
+        let username = entry.model.model_id.splitn(2, '/').next().unwrap_or("");
+
+        // Best auto-download target: largest GPU-fitting file; fallback smallest (CPU)
+        let auto_target: Option<(String, f32, bool)> =
+            entry.files.as_ref().and_then(|files| {
+                if files.is_empty() {
+                    return None;
+                }
+                if let Some(f) = files
+                    .iter()
+                    .filter(|f| (f.size_gb() * 1024.0) as u64 <= gpu_total_mb)
+                    .max_by_key(|f| f.size_bytes)
+                {
+                    return Some((f.quant_label(), f.size_gb(), false));
+                }
+                files
+                    .iter()
+                    .min_by_key(|f| f.size_bytes)
+                    .map(|f| (f.quant_label(), f.size_gb(), true))
+            });
+
+        let any_configured = self.config.models.iter()
+            .any(|m| m.ollama_model.starts_with(&hf_prefix));
+
+        ui.push_id(&entry.model.model_id, |ui| {
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+
+                // ── Row 1: name | size + Download button ────────────────────
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&short_name).strong());
+                    ui.label(
+                        RichText::new(format!("by {username}"))
+                            .small()
+                            .weak(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match &auto_target {
+                            Some((quant, size_gb, is_cpu_only)) => {
+                                let btn = if any_configured {
+                                    "✓ Added"
+                                } else if *is_cpu_only {
+                                    "Download (CPU)"
+                                } else {
+                                    "Download"
+                                };
+                                if ui
+                                    .add_enabled(!any_configured, egui::Button::new(btn))
+                                    .clicked()
+                                {
+                                    if *is_cpu_only {
+                                        self.state.lock().unwrap().pending_cpu_warning =
+                                            Some((hf_prefix.clone(), quant.clone()));
+                                    } else {
+                                        self.state.lock().unwrap().pending_add =
+                                            Some((hf_prefix.clone(), quant.clone()));
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(format!("~{size_gb:.1} GB"))
+                                        .color(Color32::from_rgb(160, 160, 170)),
+                                );
+                            }
+                            None => {
+                                if entry.files_loading {
+                                    ui.add(egui::Spinner::new().size(14.0));
+                                }
+                            }
+                        }
+                    });
+                });
+
+                // ── Row 2: download count ────────────────────────────────────
+                if entry.model.downloads > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} downloads",
+                            ollama::format_downloads(entry.model.downloads)
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(120, 120, 135)),
+                    );
+                }
+
+                // ── Row 3: quant pills ───────────────────────────────────────
+                if let Some(files) = &entry.files {
+                    if !files.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for file in files.iter().take(10) {
+                                let quant = file.quant_label();
+                                let fits = (file.size_gb() * 1024.0) as u64 <= gpu_total_mb;
+                                let too_large = gpu_info.is_some() && !fits;
+                                let ollama_tag = format!("{}:{}", hf_prefix, quant);
+                                let added = already_configured(&self.config, &ollama_tag);
+                                if added {
+                                    pill(ui, &quant, false)
+                                        .on_hover_text("Already in your configured models");
+                                } else {
+                                    let (resp, clicked) = pill_button(ui, &quant, too_large);
+                                    if too_large {
+                                        resp.on_hover_text(format!(
+                                            "~{:.1} GB — too large for GPU, will run on CPU",
+                                            file.size_gb()
+                                        ));
+                                    } else {
+                                        resp.on_hover_text(format!(
+                                            "~{:.1} GB — click to add",
+                                            file.size_gb()
+                                        ));
+                                    }
+                                    if clicked {
+                                        if too_large {
+                                            self.state.lock().unwrap().pending_cpu_warning =
+                                                Some((hf_prefix.clone(), quant));
+                                        } else {
+                                            self.state.lock().unwrap().pending_add =
+                                                Some((hf_prefix.clone(), quant));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                } else if entry.files_loading {
+                    ui.add_space(4.0);
+                    ui.add(egui::Spinner::new().size(12.0));
+                }
+            });
+        });
+    }
+
+    fn do_hf_search_bg(&self, ctx: egui::Context, query: String) {
+        let state = Arc::clone(&self.state);
+        {
+            let mut s = state.lock().unwrap();
+            s.hf_search_busy = true;
+            s.hf_search_error = None;
+            s.hf_search_results.clear();
+        }
+        ctx.request_repaint();
+        thread::spawn(move || {
+            match ollama::search_hf_gguf(&query) {
+                Ok(models) => {
+                    let entries: Vec<HfResultEntry> = models
+                        .into_iter()
+                        .take(8)
+                        .map(|m| HfResultEntry { model: m, files: None, files_loading: true })
+                        .collect();
+                    let count = entries.len();
+                    {
+                        let mut s = state.lock().unwrap();
+                        s.hf_search_results = entries;
+                        s.hf_search_busy = false;
+                    }
+                    ctx.request_repaint();
+                    fetch_hf_files_parallel(&state, &ctx, count, HfFetchTarget::Search);
+                }
+                Err(e) => {
+                    let mut s = state.lock().unwrap();
+                    s.hf_search_busy = false;
+                    s.hf_search_error = Some(e.to_string());
+                    drop(s);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
     fn do_search_bg(&self, ctx: egui::Context, query: String) {
         let state = Arc::clone(&self.state);
         {
@@ -2038,6 +2377,64 @@ fn start_model_tags_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
             ctx2.request_repaint();
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// HuggingFace file parallel fetch
+// ---------------------------------------------------------------------------
+
+enum HfFetchTarget {
+    Search,
+    Popular,
+}
+
+fn fetch_hf_files_parallel(
+    state: &Arc<Mutex<GuiState>>,
+    ctx: &egui::Context,
+    count: usize,
+    target: HfFetchTarget,
+) {
+    let popular = matches!(target, HfFetchTarget::Popular);
+    for idx in 0..count {
+        let state2 = Arc::clone(state);
+        let ctx2 = ctx.clone();
+        let model_id = {
+            let s = state.lock().unwrap();
+            let list = if popular { &s.hf_popular } else { &s.hf_search_results };
+            list.get(idx).map(|e| e.model.model_id.clone()).unwrap_or_default()
+        };
+        thread::spawn(move || {
+            let files = ollama::list_hf_repo_files(&model_id).unwrap_or_default();
+            let mut s = state2.lock().unwrap();
+            let list = if popular { &mut s.hf_popular } else { &mut s.hf_search_results };
+            if let Some(entry) = list.get_mut(idx) {
+                if entry.model.model_id == model_id {
+                    entry.files = Some(files);
+                    entry.files_loading = false;
+                }
+            }
+            drop(s);
+            ctx2.request_repaint();
+        });
+    }
+}
+
+fn start_hf_popular_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let models = ollama::list_hf_popular_gguf().unwrap_or_default();
+        let entries: Vec<HfResultEntry> = models
+            .into_iter()
+            .map(|m| HfResultEntry { model: m, files: None, files_loading: true })
+            .collect();
+        let count = entries.len();
+        {
+            let mut s = state.lock().unwrap();
+            s.hf_popular = entries;
+            s.hf_popular_loaded = true;
+        }
+        ctx.request_repaint();
+        fetch_hf_files_parallel(&state, &ctx, count, HfFetchTarget::Popular);
+    });
 }
 
 // ---------------------------------------------------------------------------
