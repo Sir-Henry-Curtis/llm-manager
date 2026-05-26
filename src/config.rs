@@ -273,3 +273,124 @@ pub fn litellm_config_path() -> PathBuf {
 pub fn pid_file_path() -> PathBuf {
     data_dir().join("litellm.pid")
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn default_config_has_required_fields() {
+        let cfg = AppConfig::default_with_models();
+        assert!(!cfg.models.is_empty(), "default config must have models");
+        for m in &cfg.models {
+            assert!(!m.name.is_empty(), "model name must not be empty");
+            assert!(!m.ollama_model.is_empty(), "ollama_model must not be empty");
+            assert!(!m.ollama_base.is_empty(), "ollama_base must not be empty");
+        }
+    }
+
+    #[test]
+    fn server_defaults_are_correct() {
+        let cfg = AppConfig::default_with_models();
+        assert_eq!(cfg.server.host, "localhost");
+        assert_eq!(cfg.server.port, 4000);
+        assert!(cfg.server.database_url.is_none());
+    }
+
+    #[test]
+    fn config_round_trips_through_toml() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let original = AppConfig::default_with_models();
+        original.save(&path).unwrap();
+
+        let loaded = AppConfig::load(&path).unwrap();
+        assert_eq!(loaded.models.len(), original.models.len());
+        assert_eq!(loaded.server.port, original.server.port);
+        assert_eq!(loaded.models[0].name, original.models[0].name);
+        assert_eq!(loaded.models[0].ollama_model, original.models[0].ollama_model);
+    }
+
+    #[test]
+    fn save_creates_parent_directories() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+
+        let cfg = AppConfig::default_with_models();
+        cfg.save(&path).unwrap();
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn generate_yaml_contains_all_model_names() {
+        let cfg = AppConfig::default_with_models();
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        for m in &cfg.models {
+            assert!(yaml.contains(&m.name), "YAML missing model name: {}", m.name);
+            assert!(yaml.contains(&m.ollama_model), "YAML missing ollama_model: {}", m.ollama_model);
+        }
+    }
+
+    #[test]
+    fn generate_yaml_contains_master_key() {
+        let cfg = AppConfig::default_with_models();
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(yaml.contains("master_key"));
+    }
+
+    #[test]
+    fn generate_yaml_no_mcp_section_when_empty() {
+        let cfg = AppConfig::default_with_models();
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(!yaml.contains("mcp_servers"));
+    }
+
+    #[test]
+    fn generate_yaml_includes_http_mcp_server() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.mcp_servers.push(McpServerConfig {
+            name: "my-server".to_string(),
+            url: Some("http://localhost:8080/mcp".to_string()),
+            command: None,
+            args: vec![],
+            env: Default::default(),
+        });
+
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(yaml.contains("my-server"));
+        assert!(yaml.contains("http://localhost:8080/mcp"));
+        assert!(yaml.contains("mcp_servers"));
+    }
+
+    #[test]
+    fn generate_yaml_includes_stdio_mcp_server() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.mcp_servers.push(McpServerConfig {
+            name: "stdio-server".to_string(),
+            url: None,
+            command: Some("/usr/bin/mcp-tool".to_string()),
+            args: vec!["--root".to_string(), "/tmp".to_string()],
+            env: Default::default(),
+        });
+
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(yaml.contains("stdio-server"));
+        assert!(yaml.contains("/usr/bin/mcp-tool"));
+    }
+
+    #[test]
+    fn generate_yaml_includes_database_url_when_set() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.server.database_url = Some("postgresql://user:pass@localhost/litellm".to_string());
+
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(yaml.contains("database_url"));
+        assert!(yaml.contains("postgresql://"));
+    }
+}

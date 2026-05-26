@@ -194,16 +194,22 @@ fn log_path() -> PathBuf {
 }
 
 fn read_pid() -> Option<u32> {
-    let text = fs::read_to_string(pid_file_path()).ok()?;
-    text.trim().parse().ok()
+    read_pid_at(&pid_file_path())
+}
+
+fn read_pid_at(path: &std::path::Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 fn write_pid(pid: u32) -> Result<()> {
-    let path = pid_file_path();
+    write_pid_at(pid, &pid_file_path())
+}
+
+fn write_pid_at(pid: u32, path: &std::path::Path) -> Result<()> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
     }
-    fs::write(&path, pid.to_string())?;
+    fs::write(path, pid.to_string())?;
     Ok(())
 }
 
@@ -252,6 +258,42 @@ fn kill_process(pid: u32) -> Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn kill_process(_pid: u32) -> Result<()> {
     bail!("Process termination not supported on this platform");
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn pid_round_trips_through_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.pid");
+
+        write_pid_at(12345, &path).unwrap();
+        assert_eq!(read_pid_at(&path), Some(12345));
+    }
+
+    #[test]
+    fn read_pid_missing_file_returns_none() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nonexistent.pid");
+        assert_eq!(read_pid_at(&path), None);
+    }
+
+    #[test]
+    fn write_pid_creates_parent_directory() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sub").join("nested").join("test.pid");
+
+        write_pid_at(42, &path).unwrap();
+        assert!(path.exists());
+        assert_eq!(read_pid_at(&path), Some(42));
+    }
 }
 
 /// Run `prisma db push` against the configured database.

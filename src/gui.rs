@@ -949,7 +949,7 @@ impl LLMManagerApp {
                         // Sizes known: only show if at least one fits the GPU.
                         tags.iter().any(|t| {
                             ollama::estimate_vram_gb(t)
-                                .map_or(false, |v| (v * 1024.0) as u64 <= gpu_total_mb)
+                                .is_some_and(|v| (v * 1024.0) as u64 <= gpu_total_mb)
                         })
                     }
                     Some(_) => {
@@ -1098,7 +1098,7 @@ impl LLMManagerApp {
                                 let vram_gb = ollama::estimate_vram_gb(tag);
                                 let too_large = gpu_info
                                     .as_ref()
-                                    .map_or(false, |g| vram_gb.map_or(false, |v| g.too_large(v)));
+                                    .is_some_and(|g| vram_gb.is_some_and(|v| g.too_large(v)));
                                 if gpu_only_tags && too_large {
                                     continue;
                                 }
@@ -1277,8 +1277,8 @@ impl LLMManagerApp {
                                 if has_current {
                                     let vram_gb = parse_size_hint_gb(&model.size_hint)
                                         .or_else(|| ollama::estimate_vram_gb(current_tag));
-                                    let too_large = gpu_info.as_ref().map_or(false, |g| {
-                                        vram_gb.map_or(false, |v| g.too_large(v))
+                                    let too_large = gpu_info.as_ref().is_some_and(|g| {
+                                        vram_gb.is_some_and(|v| g.too_large(v))
                                     });
                                     let is_downloaded =
                                         matches!(model.status, ModelStatus::Available);
@@ -1330,8 +1330,8 @@ impl LLMManagerApp {
                                         continue;
                                     }
                                     let vram_gb = ollama::estimate_vram_gb(tag);
-                                    let too_large = gpu_info.as_ref().map_or(false, |g| {
-                                        vram_gb.map_or(false, |v| g.too_large(v))
+                                    let too_large = gpu_info.as_ref().is_some_and(|g| {
+                                        vram_gb.is_some_and(|v| g.too_large(v))
                                     });
 
                                     if tag == effective_current {
@@ -1380,8 +1380,8 @@ impl LLMManagerApp {
                                 if !current_shown && has_current {
                                     let vram_gb = parse_size_hint_gb(&model.size_hint)
                                         .or_else(|| ollama::estimate_vram_gb(current_tag));
-                                    let too_large = gpu_info.as_ref().map_or(false, |g| {
-                                        vram_gb.map_or(false, |v| g.too_large(v))
+                                    let too_large = gpu_info.as_ref().is_some_and(|g| {
+                                        vram_gb.is_some_and(|v| g.too_large(v))
                                     });
                                     let is_downloaded =
                                         matches!(model.status, ModelStatus::Available);
@@ -2060,7 +2060,7 @@ impl LLMManagerApp {
         let gpu_total_mb = gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(u64::MAX);
         let hf_prefix = format!("hf.co/{}", entry.model.model_id);
         let short_name = ollama::hf_short_name(&entry.model.model_id);
-        let username = entry.model.model_id.splitn(2, '/').next().unwrap_or("");
+        let username = entry.model.model_id.split('/').next().unwrap_or("");
 
         // Best auto-download target: largest GPU-fitting file; fallback smallest (CPU)
         let auto_target: Option<(String, f32, bool)> =

@@ -192,3 +192,15 @@ Main thread (egui)
 ```
 
 All threads are detached (`thread::spawn` with no join handle stored). The `Arc<Mutex<GuiState>>` and `egui::Context` clones are the only synchronization primitives.
+
+## Test infrastructure
+
+Tests live in `#[cfg(test)]` modules inside each source file. This gives tests access to private helpers without requiring a separate `[lib]` target.
+
+| Layer | Approach | Dev dependency |
+| --- | --- | --- |
+| Unit tests | Pure Rust, no I/O — struct methods, pure functions, TOML round-trips | `tempfile` for PID and config path isolation |
+| Integration tests | Mock HTTP server started per test on a random port | `mockito = "1"` |
+| CI | GitHub Actions matrix on `ubuntu-latest` and `macos-latest` | `.github/workflows/ci.yml` |
+
+Functions that hardcode external URLs (`check_registry_available`, `search_hf_gguf`, `list_hf_repo_files`, etc.) have private `_at(base, ...)` variants that accept the URL as a parameter. The public functions call them with the production URL; tests call them with the `mockito` server URL. No public API surface was changed.

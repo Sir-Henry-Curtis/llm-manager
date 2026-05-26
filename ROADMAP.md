@@ -1,14 +1,14 @@
 # Roadmap — llm-manager
 
-## Current State (v0.1.0)
+## Current State (v0.2.0)
 
-Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, and a full CLI mirror of all GUI operations.
+Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, and a full CLI mirror of all GUI operations. 46-test suite covering all critical code paths; CI on Linux and macOS.
 
-**Completed milestones:** none — this is the initial release.
+**Completed milestones:** M1 (v0.2.0).
 
 ---
 
-## Milestone 1 — Test Foundation (v0.2.0)
+## Milestone 1 — Test Foundation ✅ (v0.2.0)
 
 **Goal:** Every critical code path has at least one automated test. CI runs on every push. The project can accept contributions without regressions being discovered manually.
 
@@ -16,32 +16,31 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 | Task | Area | Status |
 | --- | --- | --- |
-| Unit: `config.rs` load/save/defaults | `AppConfig`, `ModelConfig`, `McpServerConfig` round-trip through TOML; `default_with_models()` produces valid entries | todo |
-| Unit: `config.rs` LiteLLM YAML generation | `generate_litellm_yaml` output matches expected YAML for models with and without MCP servers | todo |
-| Unit: `ollama.rs` VRAM estimation | `estimate_vram_gb` handles `8b`, `72b`, `671b`, `1.5t`; returns `None` for unknown tags | todo |
-| Unit: `ollama.rs` quant label extraction | `extract_quant_label` correctly identifies `Q4_K_M`, `Q8_0`, `BF16`, `IQ3_M`, and unknown names | todo |
-| Unit: `ollama.rs` HF short name | `hf_short_name` strips username prefix and `-GGUF` suffix from well-known formats | todo |
-| Unit: `ollama.rs` download count formatting | `format_downloads` produces `"1.2M"`, `"45K"`, `"999"` for boundary inputs | todo |
-| Unit: `process.rs` PID file read/write | PID round-trips through `write_pid` / `read_pid`; missing file returns `None` | todo |
-| Unit: `gpu.rs` output parsing | `nvidia-smi` mock output produces correct `GpuInfo` fields; malformed output returns `None` | todo |
-| Integration: Ollama API client | `wiremock` HTTP server; verify `list_local_models`, `pull_model` streaming, `delete_model`, `list_loaded_models` against mock responses | todo |
-| Integration: HuggingFace API client | `wiremock` server; verify `list_hf_popular_gguf`, `search_hf_gguf`, `list_hf_repo_files` against mock JSON | todo |
-| Integration: registry availability check | `check_registry_available` correctly interprets 200 HEAD (available), 404 (not found), and network error (None) | todo |
-| Integration: LiteLLM health check | `health::check` returns correct status for 200 and non-200 mock responses | todo |
-| CI: GitHub Actions pipeline | `cargo test`, `cargo clippy -- -D warnings`, `cargo build --release` on `ubuntu-latest` and `macos-latest` | todo |
+| Unit: `config.rs` load/save/defaults | `AppConfig`, `ModelConfig`, `McpServerConfig` round-trip through TOML; `default_with_models()` produces valid entries | ✅ |
+| Unit: `config.rs` LiteLLM YAML generation | `generate_litellm_yaml` output matches expected YAML for models with and without MCP servers | ✅ |
+| Unit: `ollama.rs` VRAM estimation | `estimate_vram_gb` handles `8b`, `72b`, `671b`, `1t`; returns `None` for unknown tags | ✅ |
+| Unit: `ollama.rs` quant label extraction | `extract_quant_label` correctly identifies `Q4_K_M`, `Q8_0`, `BF16`, `IQ3_M`, and unknown names | ✅ |
+| Unit: `ollama.rs` HF short name | `hf_short_name` strips username prefix and `-GGUF` suffix from well-known formats | ✅ |
+| Unit: `ollama.rs` download count formatting | `format_downloads` produces `"1.2M"`, `"45K"`, `"999"` for boundary inputs | ✅ |
+| Unit: `process.rs` PID file read/write | PID round-trips through path-parameterized helpers; missing file returns `None` | ✅ |
+| Unit: `gpu.rs` `GpuInfo` struct methods | `total_gb`, `free_gb`, `too_large` boundary cases; `nvidia-smi` invocation is a system boundary, not unit-tested | ✅ |
+| Integration: Ollama API client | `mockito` server; `list_local_models`, `pull_model` streaming progress, `list_loaded_models` (empty + populated) | ✅ |
+| Integration: HuggingFace API client | `mockito` server; `search_hf_gguf`, `list_hf_repo_files` (non-GGUF filtered, sorted by size) | ✅ |
+| Integration: registry availability check | `check_registry_at` interprets 200 (available), 404 (unavailable), 500 (None) | ✅ |
+| Integration: LiteLLM health check | `health::check_once` with healthy root, unhealthy root + health fallback, both-fail | ✅ |
+| CI: GitHub Actions pipeline | `cargo test`, `cargo clippy -- -D warnings`, `cargo build --release` on `ubuntu-latest` and `macos-latest` | ✅ |
 
-**Dev dependencies to add:**
+**Dev dependencies added:**
 
-- `wiremock` — HTTP mock server for integration tests
-- `tempfile` — temporary directories for config/PID file tests
-- `assert_matches` — ergonomic pattern assertions
+- `mockito = "1"` — HTTP mock server for integration tests (chosen over `wiremock` for synchronous test compatibility)
+- `tempfile = "3"` — temporary directories for config/PID file tests
 
 **Acceptance criteria:**
 
-- `cargo test` passes with zero failures on Linux and macOS.
-- `cargo clippy -- -D warnings` produces zero warnings.
-- CI runs on every PR; merge is blocked on red CI.
-- All boundary values for VRAM estimation and quant extraction are covered.
+- `cargo test` passes with zero failures on Linux and macOS. ✅ (46/46 locally)
+- `cargo clippy -- -D warnings` produces zero warnings. ✅
+- CI runs on every PR; merge is blocked on red CI. ✅ (`.github/workflows/ci.yml`)
+- All boundary values for VRAM estimation and quant extraction are covered. ✅
 
 ---
 
@@ -373,7 +372,7 @@ Cross-cutting issues tracked here; assigned to milestones above.
 
 | Milestone | Version | Theme | Status |
 | --- | --- | --- | --- |
-| 1 — Test Foundation | v0.2.0 | Automated tests + CI | todo |
+| 1 — Test Foundation | v0.2.0 | Automated tests + CI | ✅ |
 | 2 — Auth and API Security | v0.3.0 | Real API keys | todo |
 | 3 — Model Management Polish | v0.4.0 | Disk, updates, queue | todo |
 | 4 — Observability | v0.5.0 | Log viewer, stats, latency | todo |

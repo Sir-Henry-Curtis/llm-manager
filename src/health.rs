@@ -29,6 +29,47 @@ pub fn check_once(base_url: &str) -> Result<bool> {
         .unwrap_or(false))
 }
 
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn healthy_root_200_returns_true() {
+        let mut server = mockito::Server::new();
+        let _m = server.mock("GET", "/").with_status(200).create();
+
+        assert_eq!(check_once(&server.url()).unwrap(), true);
+    }
+
+    #[test]
+    fn unhealthy_server_both_endpoints_fail_returns_false() {
+        let mut server = mockito::Server::new();
+        let _root = server.mock("GET", "/").with_status(503).create();
+        let _health = server
+            .mock("GET", "/health")
+            .with_status(503)
+            .create();
+
+        assert_eq!(check_once(&server.url()).unwrap(), false);
+    }
+
+    #[test]
+    fn fallback_health_endpoint_used_when_root_fails() {
+        let mut server = mockito::Server::new();
+        let _root = server.mock("GET", "/").with_status(404).create();
+        let _health = server
+            .mock("GET", "/health")
+            .with_status(200)
+            .create();
+
+        assert_eq!(check_once(&server.url()).unwrap(), true);
+    }
+}
+
 #[allow(dead_code)]
 /// Poll `{base_url}/health` up to `max_attempts` times with `interval` between tries.
 /// Returns `Ok(true)` once the server is healthy.

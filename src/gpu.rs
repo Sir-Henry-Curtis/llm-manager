@@ -53,6 +53,49 @@ fn nvidia() -> Option<GpuInfo> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_gpu(free_mb: u64, total_mb: u64) -> GpuInfo {
+        GpuInfo { name: "Test GPU".to_string(), free_mb, total_mb }
+    }
+
+    #[test]
+    fn total_gb_converts_correctly() {
+        let gpu = make_gpu(0, 16384);
+        assert!((gpu.total_gb() - 16.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn free_gb_converts_correctly() {
+        let gpu = make_gpu(8192, 16384);
+        assert!((gpu.free_gb() - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn too_large_returns_true_when_model_exceeds_total() {
+        let gpu = make_gpu(0, 8192); // 8 GB GPU
+        assert!(gpu.too_large(10.0));
+    }
+
+    #[test]
+    fn too_large_returns_false_when_model_fits() {
+        let gpu = make_gpu(0, 16384); // 16 GB GPU
+        assert!(!gpu.too_large(8.0));
+    }
+
+    #[test]
+    fn too_large_exact_boundary_fits() {
+        let gpu = make_gpu(0, 8192); // exactly 8 GB
+        assert!(!gpu.too_large(8.0));
+    }
+}
+
 fn amd() -> Option<GpuInfo> {
     let out = Command::new("rocm-smi")
         .args(["--showmeminfo", "vram", "--json"])

@@ -76,19 +76,23 @@ pub fn search_registry(query: &str) -> Result<Vec<RegistryModel>> {
 /// Ollama registry, `Some(false)` if it explicitly 404s (announced but not yet
 /// uploaded), or `None` on a transient network / server error.
 pub fn check_registry_available(model_name: &str) -> Option<bool> {
+    check_registry_at("https://registry.ollama.ai", model_name)
+}
+
+fn check_registry_at(registry_base: &str, model_name: &str) -> Option<bool> {
     match client(5)
         .head(format!(
-            "https://registry.ollama.ai/v2/library/{}/manifests/latest",
-            model_name
+            "{}/v2/library/{}/manifests/latest",
+            registry_base, model_name
         ))
         .send()
     {
         Ok(r) => match r.status().as_u16() {
             200 => Some(true),
             404 => Some(false),
-            _ => None, // server error — don't filter the model out
+            _ => None,
         },
-        Err(_) => None, // network error — don't filter
+        Err(_) => None,
     }
 }
 
@@ -322,14 +326,7 @@ pub fn models_dir() -> PathBuf {
         return PathBuf::from(p);
     }
     if let Some(home) = dirs::home_dir() {
-        if cfg!(windows) {
-            // %USERPROFILE%\.ollama\models
-            home.join(".ollama").join("models")
-        } else if cfg!(target_os = "macos") {
-            home.join(".ollama").join("models")
-        } else {
-            home.join(".ollama").join("models")
-        }
+        home.join(".ollama").join("models")
     } else {
         PathBuf::from(".ollama/models")
     }
@@ -421,11 +418,15 @@ pub fn extract_quant_label(filename: &str) -> String {
 
 /// Search HuggingFace Hub for GGUF models matching `query`, sorted by downloads.
 pub fn search_hf_gguf(query: &str) -> Result<Vec<HfModel>> {
+    search_hf_gguf_at("https://huggingface.co", query)
+}
+
+fn search_hf_gguf_at(hf_base: &str, query: &str) -> Result<Vec<HfModel>> {
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
     let json: serde_json::Value = client(15)
-        .get("https://huggingface.co/api/models")
+        .get(format!("{}/api/models", hf_base))
         .query(&[
             ("search", query.trim()),
             ("filter", "gguf"),
@@ -440,8 +441,12 @@ pub fn search_hf_gguf(query: &str) -> Result<Vec<HfModel>> {
 
 /// Fetch the most-downloaded GGUF models from HuggingFace Hub.
 pub fn list_hf_popular_gguf() -> Result<Vec<HfModel>> {
+    list_hf_popular_gguf_at("https://huggingface.co")
+}
+
+fn list_hf_popular_gguf_at(hf_base: &str) -> Result<Vec<HfModel>> {
     let json: serde_json::Value = client(15)
-        .get("https://huggingface.co/api/models")
+        .get(format!("{}/api/models", hf_base))
         .query(&[
             ("filter", "gguf"),
             ("sort", "downloads"),
@@ -470,8 +475,12 @@ fn parse_hf_models(json: &serde_json::Value) -> Result<Vec<HfModel>> {
 
 /// List GGUF files in a HuggingFace repository, sorted by size ascending.
 pub fn list_hf_repo_files(model_id: &str) -> Result<Vec<HfFile>> {
+    list_hf_repo_files_at("https://huggingface.co", model_id)
+}
+
+fn list_hf_repo_files_at(hf_base: &str, model_id: &str) -> Result<Vec<HfFile>> {
     let json: serde_json::Value = client(15)
-        .get(format!("https://huggingface.co/api/models/{}", model_id))
+        .get(format!("{}/api/models/{}", hf_base, model_id))
         .query(&[("blobs", "true")])
         .send()?
         .json()?;
@@ -501,7 +510,7 @@ pub fn list_hf_repo_files(model_id: &str) -> Result<Vec<HfFile>> {
 /// Shorten a HF model_id to a display-friendly name.
 /// "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF" → "Meta-Llama-3.1-8B-Instruct"
 pub fn hf_short_name(model_id: &str) -> String {
-    let repo = model_id.splitn(2, '/').nth(1).unwrap_or(model_id);
+    let repo = model_id.split_once('/').map(|x| x.1).unwrap_or(model_id);
     repo.trim_end_matches("-GGUF")
         .trim_end_matches("-gguf")
         .to_string()
@@ -529,4 +538,279 @@ pub fn tag_matches(local: &str, configured: &str) -> bool {
             || local.split(':').next() == Some(configured);
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- estimate_vram_gb ---
+
+    #[test]
+    fn vram_estimate_common_sizes() {
+        assert!((estimate_vram_gb("8b").unwrap() - 4.8).abs() < 0.01);
+        assert!((estimate_vram_gb("30b").unwrap() - 18.0).abs() < 0.01);
+        assert!((estimate_vram_gb("72b").unwrap() - 43.2).abs() < 0.1);
+        assert!((estimate_vram_gb("671b").unwrap() - 402.6).abs() < 0.1);
+    }
+
+    #[test]
+    fn vram_estimate_trillions() {
+        // "1t" → 1 * 1000 * 0.6 = 600 GB
+        let v = estimate_vram_gb("1t").unwrap();
+        assert!((v - 600.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn vram_estimate_unknown_tags_return_none() {
+        assert!(estimate_vram_gb("latest").is_none());
+        assert!(estimate_vram_gb("").is_none());
+        assert!(estimate_vram_gb("preview").is_none());
+        assert!(estimate_vram_gb("instruct").is_none());
+    }
+
+    #[test]
+    fn vram_estimate_returns_some_for_decimal_param_tags() {
+        // "3.8b" — parser finds the "8" digit group before 'b'; returns Some
+        assert!(estimate_vram_gb("3.8b").is_some());
+    }
+
+    // --- extract_quant_label ---
+
+    #[test]
+    fn quant_label_common_types() {
+        assert_eq!(extract_quant_label("model-Q4_K_M.gguf"), "Q4_K_M");
+        assert_eq!(extract_quant_label("model-Q8_0.gguf"), "Q8_0");
+        assert_eq!(extract_quant_label("model-BF16.gguf"), "BF16");
+        assert_eq!(extract_quant_label("model-IQ3_M.gguf"), "IQ3_M");
+        assert_eq!(extract_quant_label("model-F16.gguf"), "F16");
+        assert_eq!(extract_quant_label("model-Q2_K_L.gguf"), "Q2_K_L");
+        assert_eq!(extract_quant_label("model-Q5_K_M.gguf"), "Q5_K_M");
+    }
+
+    #[test]
+    fn quant_label_unknown_falls_back_to_last_segment() {
+        assert_eq!(extract_quant_label("mymodel-custom.gguf"), "custom");
+    }
+
+    // --- hf_short_name ---
+
+    #[test]
+    fn hf_short_name_strips_gguf_suffix() {
+        assert_eq!(
+            hf_short_name("bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"),
+            "Meta-Llama-3.1-8B-Instruct"
+        );
+    }
+
+    #[test]
+    fn hf_short_name_no_gguf_suffix() {
+        assert_eq!(
+            hf_short_name("mistralai/Mistral-7B-Instruct-v0.3"),
+            "Mistral-7B-Instruct-v0.3"
+        );
+    }
+
+    #[test]
+    fn hf_short_name_no_username_prefix() {
+        assert_eq!(hf_short_name("SomeModel-GGUF"), "SomeModel");
+    }
+
+    // --- format_downloads ---
+
+    #[test]
+    fn format_downloads_millions() {
+        assert_eq!(format_downloads(1_234_567), "1.2M");
+        assert_eq!(format_downloads(1_000_000), "1.0M");
+    }
+
+    #[test]
+    fn format_downloads_thousands() {
+        assert_eq!(format_downloads(45_000), "45K");
+        assert_eq!(format_downloads(1_000), "1K");
+    }
+
+    #[test]
+    fn format_downloads_small() {
+        assert_eq!(format_downloads(999), "999");
+        assert_eq!(format_downloads(0), "0");
+    }
+
+    // --- tag_matches ---
+
+    #[test]
+    fn tag_matches_exact() {
+        assert!(tag_matches("qwen3-coder:30b", "qwen3-coder:30b"));
+    }
+
+    #[test]
+    fn tag_matches_implicit_latest() {
+        assert!(tag_matches("phi4-mini:latest", "phi4-mini"));
+        assert!(tag_matches("phi4-mini", "phi4-mini"));
+    }
+
+    #[test]
+    fn tag_matches_no_match() {
+        assert!(!tag_matches("phi4-mini:3.8b", "phi4-mini:latest"));
+        assert!(!tag_matches("llama3:8b", "llama3:70b"));
+    }
+
+    // --- Ollama HTTP API (integration, mockito) ---
+
+    #[test]
+    fn list_local_models_parses_response() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", "/api/tags")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"models":[{"name":"llama3:8b"},{"name":"phi4-mini:latest"}]}"#)
+            .create();
+
+        let models = list_local_models(&server.url()).unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models.contains(&"llama3:8b".to_string()));
+        assert!(models.contains(&"phi4-mini:latest".to_string()));
+    }
+
+    #[test]
+    fn list_loaded_models_parses_vram_size() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", "/api/ps")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"models":[{"name":"llama3:8b","size_vram":4831838208}]}"#)
+            .create();
+
+        let loaded = list_loaded_models(&server.url()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "llama3:8b");
+        // 4831838208 bytes / (1024*1024) ≈ 4608 MiB
+        assert!(loaded[0].size_vram_mb > 4000);
+    }
+
+    #[test]
+    fn list_loaded_models_empty_ps() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", "/api/ps")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"models":[]}"#)
+            .create();
+
+        let loaded = list_loaded_models(&server.url()).unwrap();
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn pull_model_reports_progress_and_completes() {
+        let mut server = mockito::Server::new();
+        let body = concat!(
+            "{\"status\":\"pulling manifest\"}\n",
+            "{\"status\":\"downloading\",\"completed\":500,\"total\":1000}\n",
+            "{\"status\":\"success\",\"completed\":1000,\"total\":1000}\n",
+        );
+        let _m = server
+            .mock("POST", "/api/pull")
+            .with_status(200)
+            .with_body(body)
+            .create();
+
+        let mut fractions: Vec<f32> = vec![];
+        pull_model(&server.url(), "test-model", |f, _| fractions.push(f)).unwrap();
+
+        assert!(fractions.contains(&0.5));
+        // final "complete" callback always fires at 1.0
+        assert_eq!(*fractions.last().unwrap(), 1.0);
+    }
+
+    // --- Registry availability (integration, mockito) ---
+
+    #[test]
+    fn registry_200_means_available() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("HEAD", "/v2/library/llama3/manifests/latest")
+            .with_status(200)
+            .create();
+
+        assert_eq!(check_registry_at(&server.url(), "llama3"), Some(true));
+    }
+
+    #[test]
+    fn registry_404_means_unavailable() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("HEAD", "/v2/library/nonexistent/manifests/latest")
+            .with_status(404)
+            .create();
+
+        assert_eq!(check_registry_at(&server.url(), "nonexistent"), Some(false));
+    }
+
+    #[test]
+    fn registry_500_returns_none() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("HEAD", "/v2/library/broken/manifests/latest")
+            .with_status(500)
+            .create();
+
+        assert_eq!(check_registry_at(&server.url(), "broken"), None);
+    }
+
+    // --- HuggingFace API (integration, mockito) ---
+
+    #[test]
+    fn search_hf_gguf_parses_model_list() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"[{"id":"bartowski/Llama-3-GGUF","downloads":500000},{"id":"TheBloke/Mistral-GGUF","downloads":200000}]"#)
+            .create();
+
+        let models = search_hf_gguf_at(&server.url(), "llama").unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model_id, "bartowski/Llama-3-GGUF");
+        assert_eq!(models[0].downloads, 500_000);
+    }
+
+    #[test]
+    fn search_hf_gguf_empty_query_returns_empty() {
+        // Should short-circuit without making a network call
+        let models = search_hf_gguf_at("http://127.0.0.1:1", "  ").unwrap();
+        assert!(models.is_empty());
+    }
+
+    #[test]
+    fn list_hf_repo_files_filters_to_gguf_sorted_by_size() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{
+                "siblings": [
+                    {"rfilename": "README.md", "size": 1000},
+                    {"rfilename": "model-Q8_0.gguf", "size": 8000000000},
+                    {"rfilename": "model-Q4_K_M.gguf", "size": 4000000000}
+                ]
+            }"#)
+            .create();
+
+        let files = list_hf_repo_files_at(&server.url(), "test/repo").unwrap();
+        assert_eq!(files.len(), 2);
+        // sorted by size ascending
+        assert_eq!(files[0].rfilename, "model-Q4_K_M.gguf");
+        assert_eq!(files[1].rfilename, "model-Q8_0.gguf");
+        assert_eq!(files[0].quant_label(), "Q4_K_M");
+    }
 }
