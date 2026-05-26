@@ -1,12 +1,22 @@
-use crate::config::{config_path, AppConfig, McpServerConfig, ModelConfig};
-use crate::{gpu, health, ollama, process, setup};
+use crate::config::{config_path, data_dir, AppConfig, McpServerConfig, ModelConfig};
+use crate::{gpu, health, ollama, process, setup, stats};
 use crate::process::process_alive;
 use egui::{Align, Color32, Layout, RichText};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 const OLLAMA_DEFAULT_BASE: &str = "http://localhost:11434";
+
+#[derive(Debug, Clone, PartialEq)]
+enum LogLevel {
+    All,
+    Info,
+    Warning,
+    Error,
+}
 
 // ---------------------------------------------------------------------------
 // State types
@@ -22,6 +32,14 @@ pub enum ModelStatus {
     Deleting,
 }
 
+/// A queued or in-flight model download request.
+#[derive(Debug, Clone)]
+pub struct PullRequest {
+    pub model_name: String,
+    pub ollama_tag: String,
+    pub ollama_base: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelUiState {
     pub name: String,
@@ -30,6 +48,14 @@ pub struct ModelUiState {
     pub ollama_base: String,
     pub size_hint: String,
     pub status: ModelStatus,
+    /// Disk size in bytes from /api/tags; 0 = not yet known.
+    pub size_bytes: u64,
+    /// Local manifest digest from /api/tags; empty = not yet known.
+    pub digest: String,
+    /// None = not yet checked; Some(true) = update available; Some(false) = up to date.
+    pub update_available: Option<bool>,
+    /// True once a remote digest check has been started for this model.
+    pub update_check_started: bool,
     /// Available size tags for this model family fetched from the Ollama registry.
     pub available_tags: Option<Vec<String>>,
     pub tags_loading: bool,
@@ -80,6 +106,11 @@ pub struct GuiState {
     // Popular models (pre-fetched at startup)
     pub popular_results: Vec<SearchResultEntry>,
     pub popular_loaded: bool,
+    // Download queue
+    pub pull_queue: VecDeque<PullRequest>,
+    pub active_pull_name: Option<String>,
+    /// Cancel flag wired to the currently-running pull thread.
+    pub active_cancel: Option<Arc<AtomicBool>>,
     // Deferred actions processed in update()
     pub pending_add: Option<(String, String)>,       // (model_name, tag)
     pub pending_unload: Option<String>,              // ollama_model string
@@ -95,6 +126,12 @@ pub struct GuiState {
     pub hf_search_error: Option<String>,
     pub hf_popular: Vec<HfResultEntry>,
     pub hf_popular_loaded: bool,
+    // Log pane (updated by log-tail thread)
+    pub log_lines: Vec<String>,
+    // Per-model request stats (updated by log-tail thread from SQLite)
+    pub model_stats: HashMap<String, stats::ModelStats>,
+    // Ollama error banner (set when a known error pattern is detected in the log)
+    pub ollama_error_banner: Option<String>,
 }
 
 impl GuiState {
@@ -109,6 +146,10 @@ impl GuiState {
                 ollama_base: m.ollama_base.clone(),
                 size_hint: m.size_hint.clone(),
                 status: ModelStatus::Unknown,
+                size_bytes: 0,
+                digest: String::new(),
+                update_available: None,
+                update_check_started: false,
                 available_tags: None,
                 tags_loading: true,
             })
@@ -131,6 +172,9 @@ impl GuiState {
             cpu_usage: 0.0,
             prev_cpu_idle: 0,
             prev_cpu_total: 0,
+            pull_queue: VecDeque::new(),
+            active_pull_name: None,
+            active_cancel: None,
             search_query_buf: String::new(),
             search_trigger: false,
             search_results: Vec::new(),
@@ -151,6 +195,9 @@ impl GuiState {
             hf_search_error: None,
             hf_popular: Vec::new(),
             hf_popular_loaded: false,
+            log_lines: Vec::new(),
+            model_stats: HashMap::new(),
+            ollama_error_banner: None,
         }
     }
 }
@@ -182,6 +229,12 @@ pub struct LLMManagerApp {
     mcp_new_command: String,
     mcp_new_args: String,
     mcp_add_error: Option<String>,
+    // Settings — API key display
+    key_revealed: bool,
+    // Log pane UI state
+    log_level_filter: LogLevel,
+    log_model_filter: String,
+    log_tail_started: bool,
 }
 
 impl LLMManagerApp {
@@ -210,6 +263,10 @@ impl LLMManagerApp {
             mcp_new_command: String::new(),
             mcp_new_args: String::new(),
             mcp_add_error: None,
+            key_revealed: false,
+            log_level_filter: LogLevel::All,
+            log_model_filter: String::new(),
+            log_tail_started: false,
         }
     }
 }
@@ -231,6 +288,10 @@ impl eframe::App for LLMManagerApp {
         if !self.hf_popular_fetch_started {
             self.hf_popular_fetch_started = true;
             start_hf_popular_fetch(Arc::clone(&self.state), ctx.clone());
+        }
+        if !self.log_tail_started {
+            self.log_tail_started = true;
+            start_log_tail(Arc::clone(&self.state), ctx.clone());
         }
 
         ctx.request_repaint_after(Duration::from_secs(3));
@@ -304,6 +365,32 @@ impl eframe::App for LLMManagerApp {
                         .small()
                         .weak(),
                 );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let s = self.state.lock().unwrap();
+                    let total_bytes: u64 = s.models.iter().map(|m| m.size_bytes).sum();
+                    let queue_depth = s.pull_queue.len();
+                    drop(s);
+
+                    if queue_depth > 0 {
+                        ui.label(
+                            RichText::new(format!("{queue_depth} queued"))
+                                .small()
+                                .color(Color32::LIGHT_BLUE),
+                        );
+                        ui.label(RichText::new(" · ").small().weak());
+                    }
+                    if total_bytes > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Models: {:.1} GB",
+                                total_bytes as f64 / 1_073_741_824.0
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                });
             });
             ui.add_space(4.0);
         });
@@ -314,6 +401,7 @@ impl eframe::App for LLMManagerApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add_space(4.0);
+                    self.draw_ollama_error_banner(ui);
                     self.draw_proxy_controls(ui, ctx);
                     ui.add_space(8.0);
                     self.draw_setup_section(ui, ctx);
@@ -321,6 +409,10 @@ impl eframe::App for LLMManagerApp {
                     self.draw_models_section(ui, ctx);
                     ui.add_space(8.0);
                     self.draw_mcp_section(ui);
+                    ui.add_space(8.0);
+                    self.draw_settings_section(ui, ctx);
+                    ui.add_space(8.0);
+                    self.draw_log_pane(ui);
                     ui.add_space(8.0);
                     ui.allocate_space(ui.available_size());
                 });
@@ -522,6 +614,48 @@ fn draw_cpu_bar(ui: &mut egui::Ui, usage: f32) {
     );
 }
 
+/// Draw a small latency sparkline using `egui::Painter`.
+fn draw_sparkline(ui: &mut egui::Ui, latencies: &[f64], width: f32, height: f32) {
+    if latencies.len() < 2 {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let max_ms = latencies.iter().cloned().fold(f64::NEG_INFINITY, f64::max).max(1.0);
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius::same(2), Color32::from_rgb(25, 25, 30));
+    let n = latencies.len();
+    let dx = width / (n - 1) as f32;
+    let points: Vec<egui::Pos2> = latencies
+        .iter()
+        .enumerate()
+        .map(|(i, &ms)| {
+            let x = rect.min.x + i as f32 * dx;
+            let y = rect.max.y - (ms / max_ms) as f32 * height * 0.9;
+            egui::pos2(x, y)
+        })
+        .collect();
+    for w in points.windows(2) {
+        p.line_segment(
+            [w[0], w[1]],
+            egui::Stroke::new(1.2, Color32::from_rgb(70, 170, 110)),
+        );
+    }
+}
+
+/// Format a token count compactly: 1_234_567 → "1.2M", 45_678 → "45.7K", 999 → "999".
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pill helpers
 // ---------------------------------------------------------------------------
@@ -662,12 +796,20 @@ impl LLMManagerApp {
 
             ui.horizontal(|ui| {
                 ui.label(RichText::new("API key:").weak().small());
-                ui.label(RichText::new("sk-local").monospace().small());
-                ui.label(
-                    RichText::new("  (use as password for /ui login too)")
-                        .weak()
-                        .small(),
-                );
+                let key = &self.config.server.api_key;
+                let display = if self.key_revealed {
+                    key.clone()
+                } else {
+                    format!("{}…", &key[..8.min(key.len())])
+                };
+                ui.label(RichText::new(&display).monospace().small());
+                if ui.small_button(if self.key_revealed { "Hide" } else { "Reveal" }).clicked() {
+                    self.key_revealed = !self.key_revealed;
+                }
+                if ui.small_button("Copy").clicked() {
+                    ui.ctx().copy_text(key.clone());
+                }
+                ui.label(RichText::new("(Bearer token + /ui password)").weak().small());
             });
 
             ui.add_space(2.0);
@@ -1189,6 +1331,21 @@ impl LLMManagerApp {
                                 self.state.lock().unwrap().pending_unload =
                                     Some(model.ollama_model.clone());
                             }
+                            if model.size_bytes > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.1} GB",
+                                        model.size_bytes as f64 / 1_073_741_824.0
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                            // Update-available badge
+                            if model.update_available == Some(true)
+                                && ui.small_button("↑ Update").on_hover_text("A newer version is available in the registry").clicked() {
+                                self.do_pull(ctx.clone(), model);
+                            }
                             ui.label(RichText::new("Available").small().color(Color32::GREEN));
                             led(ui, Color32::GREEN);
                         }
@@ -1198,7 +1355,17 @@ impl LLMManagerApp {
                         }
                         ModelStatus::NotFound => {
                             if ollama_online {
-                                if ui.button("Download").clicked() {
+                                let queued = {
+                                    let s = self.state.lock().unwrap();
+                                    s.pull_queue.iter().any(|r| r.model_name == model.name)
+                                };
+                                if queued {
+                                    if ui.small_button("Dequeue").clicked() {
+                                        let mut s = self.state.lock().unwrap();
+                                        s.pull_queue.retain(|r| r.model_name != model.name);
+                                    }
+                                    ui.label(RichText::new("Queued").small().color(Color32::LIGHT_BLUE));
+                                } else if ui.button("Download").clicked() {
                                     self.do_pull(ctx.clone(), model);
                                 }
                                 if !model.size_hint.is_empty() {
@@ -1219,6 +1386,14 @@ impl LLMManagerApp {
                             } else {
                                 text.clone()
                             };
+                            // Cancel button for the active pull
+                            let is_active = self.state.lock().unwrap()
+                                .active_pull_name.as_deref() == Some(&model.name);
+                            if is_active && ui.small_button("Cancel").clicked() {
+                                if let Some(cancel) = self.state.lock().unwrap().active_cancel.clone() {
+                                    cancel.store(true, Ordering::Relaxed);
+                                }
+                            }
                             ui.add(
                                 egui::ProgressBar::new(frac)
                                     .desired_width(160.0)
@@ -1416,6 +1591,34 @@ impl LLMManagerApp {
                 );
                 ui.label(RichText::new(text).small().weak());
             }
+
+            // ── Row 5: per-model request stats + sparkline ─────────────────
+            let stats_opt = {
+                let s = self.state.lock().unwrap();
+                s.model_stats.get(&model.name).cloned()
+            };
+            if let Some(ref st) = stats_opt {
+                if st.requests > 0 {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} reqs · {}→{} tok · p50 {:.1}s · p95 {:.1}s",
+                                st.requests,
+                                format_tokens(st.tokens_in),
+                                format_tokens(st.tokens_out),
+                                st.latency_p50_ms / 1000.0,
+                                st.latency_p95_ms / 1000.0,
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        if !st.recent_latencies.is_empty() {
+                            draw_sparkline(ui, &st.recent_latencies, 80.0, 16.0);
+                        }
+                    });
+                }
+            }
         }); }); // group + push_id
     }
 
@@ -1547,45 +1750,14 @@ impl LLMManagerApp {
         ollama_tag: String,
         ollama_base: String,
     ) {
-        let state = Arc::clone(&self.state);
-        {
-            let mut s = state.lock().unwrap();
-            if let Some(m) = s.models.iter_mut().find(|m| m.name == model_name) {
-                m.status = ModelStatus::Pulling {
-                    fraction: 0.0,
-                    text: "Preparing…".to_string(),
-                };
-            }
-        }
-        ctx.request_repaint();
-
-        thread::spawn(move || {
-            let name_cb = model_name.clone();
-            let state_cb = Arc::clone(&state);
-            let ctx_cb = ctx.clone();
-
-            let result = ollama::pull_model(&ollama_base, &ollama_tag, move |frac, text| {
-                let mut s = state_cb.lock().unwrap();
-                if let Some(m) = s.models.iter_mut().find(|m| m.name == name_cb) {
-                    m.status = ModelStatus::Pulling {
-                        fraction: frac,
-                        text: text.to_string(),
-                    };
-                }
-                drop(s);
-                ctx_cb.request_repaint();
-            });
-
-            let mut s = state.lock().unwrap();
-            if let Some(m) = s.models.iter_mut().find(|m| m.name == model_name) {
-                m.status = match result {
-                    Ok(()) => ModelStatus::Available,
-                    Err(e) => ModelStatus::PullError(e.to_string()),
-                };
-            }
+        let req = PullRequest { model_name, ollama_tag, ollama_base };
+        let mut s = self.state.lock().unwrap();
+        if s.active_pull_name.is_some() {
+            s.pull_queue.push_back(req);
+        } else {
             drop(s);
-            ctx.request_repaint();
-        });
+            start_pull_thread(Arc::clone(&self.state), ctx, req);
+        }
     }
 
     fn do_add_model(&mut self, ctx: egui::Context, model_name: String, tag: String) {
@@ -1629,6 +1801,10 @@ impl LLMManagerApp {
                     fraction: 0.0,
                     text: "Preparing…".to_string(),
                 },
+                size_bytes: 0,
+                digest: String::new(),
+                update_available: None,
+                update_check_started: false,
                 available_tags: None,
                 tags_loading: true,
             });
@@ -1721,7 +1897,8 @@ impl LLMManagerApp {
             let state_cb = Arc::clone(&state);
             let ctx_cb = ctx.clone();
 
-            let result = ollama::pull_model(&ollama_base, &new_model, move |frac, text| {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let result = ollama::pull_model(&ollama_base, &new_model, &cancel, move |frac, text: &str| {
                 let mut s = state_cb.lock().unwrap();
                 if let Some(m) = s.models.iter_mut().find(|m| m.name == name_cb) {
                     m.status = ModelStatus::Pulling {
@@ -1917,6 +2094,186 @@ impl LLMManagerApp {
         let _ = self.config.save(&config_path());
         let mut s = self.state.lock().unwrap();
         s.models.retain(|m| m.name != name);
+    }
+
+    // ── Settings ─────────────────────────────────────────────────────────────
+
+    fn draw_settings_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::CollapsingHeader::new(RichText::new("Settings").size(16.0).strong())
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+
+                ui.label(RichText::new("API Key").strong().small());
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "This key is the LiteLLM master_key. Set it as the Bearer token \
+                         in API requests and as the password for the /ui admin panel.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+
+                let key = self.config.server.api_key.clone();
+                let display = if self.key_revealed {
+                    key.clone()
+                } else {
+                    format!("{}…", &key[..8.min(key.len())])
+                };
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&display).monospace());
+                    if ui.button(if self.key_revealed { "Hide" } else { "Reveal" }).clicked() {
+                        self.key_revealed = !self.key_revealed;
+                    }
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(key.clone());
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                let running = self.state.lock().unwrap().litellm_pid_alive;
+                let btn = egui::Button::new("Regenerate Key");
+                if ui.add(btn).on_hover_text(
+                    if running {
+                        "Generates a new key, saves config, and restarts LiteLLM"
+                    } else {
+                        "Generates a new key and saves config"
+                    }
+                ).clicked() {
+                    self.do_regenerate_key(ctx.clone());
+                }
+            });
+    }
+
+    // ── Observability ─────────────────────────────────────────────────────────
+
+    fn draw_ollama_error_banner(&self, ui: &mut egui::Ui) {
+        let banner = self.state.lock().unwrap().ollama_error_banner.clone();
+        if let Some(msg) = banner {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgb(80, 30, 30))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .corner_radius(egui::CornerRadius::same(4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("⚠").color(Color32::LIGHT_RED));
+                        ui.label(RichText::new(&msg).color(Color32::LIGHT_RED).small());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                self.state.lock().unwrap().ollama_error_banner = None;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    fn draw_log_pane(&mut self, ui: &mut egui::Ui) {
+        let line_count = self.state.lock().unwrap().log_lines.len();
+        let header = if line_count > 0 {
+            format!("LiteLLM Log  ({line_count} lines)")
+        } else {
+            "LiteLLM Log".to_string()
+        };
+        egui::CollapsingHeader::new(RichText::new(header).size(16.0).strong())
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+
+                // Filter controls
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Level:").small());
+                    ui.selectable_value(&mut self.log_level_filter, LogLevel::All, "All");
+                    ui.selectable_value(&mut self.log_level_filter, LogLevel::Info, "INFO");
+                    ui.selectable_value(&mut self.log_level_filter, LogLevel::Warning, "WARN");
+                    ui.selectable_value(&mut self.log_level_filter, LogLevel::Error, "ERROR");
+
+                    ui.separator();
+                    ui.label(RichText::new("Filter:").small());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.log_model_filter)
+                            .hint_text("model name or keyword")
+                            .desired_width(160.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if !self.log_model_filter.is_empty() && ui.small_button("×").clicked() {
+                        self.log_model_filter.clear();
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Log content
+                let lines: Vec<String> = {
+                    let s = self.state.lock().unwrap();
+                    s.log_lines.clone()
+                };
+
+                let level_filter = &self.log_level_filter;
+                let model_filter = self.log_model_filter.to_lowercase();
+
+                let filtered: Vec<&String> = lines
+                    .iter()
+                    .filter(|line| {
+                        let level = stats::classify_level(line);
+                        let level_ok = match level_filter {
+                            LogLevel::All => true,
+                            LogLevel::Info => level == "INFO",
+                            LogLevel::Warning => level == "WARNING",
+                            LogLevel::Error => level == "ERROR",
+                        };
+                        let model_ok = model_filter.is_empty()
+                            || line.to_lowercase().contains(&model_filter);
+                        level_ok && model_ok
+                    })
+                    .collect();
+
+                let total = filtered.len();
+                if total == 0 {
+                    ui.label(RichText::new("No log entries match the current filters.").weak().small());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("log_scroll")
+                        .max_height(240.0)
+                        .auto_shrink([false, true])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &filtered {
+                                let level = stats::classify_level(line);
+                                let color = match level {
+                                    "ERROR" => Color32::from_rgb(220, 80, 80),
+                                    "WARNING" => Color32::from_rgb(210, 160, 50),
+                                    _ => Color32::from_rgb(160, 160, 165),
+                                };
+                                ui.label(
+                                    RichText::new(*line)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(color),
+                                );
+                            }
+                        });
+                }
+            });
+    }
+
+    fn do_regenerate_key(&mut self, ctx: egui::Context) {
+        self.config.server.api_key = crate::config::generate_api_key();
+        self.key_revealed = false;
+        if let Err(e) = self.config.save(&config_path()) {
+            eprintln!("Failed to save config after key rotation: {e}");
+            return;
+        }
+        if self.state.lock().unwrap().litellm_pid_alive {
+            self.do_restart(ctx);
+        }
     }
 
     fn do_unload(&self, ctx: egui::Context, ollama_model: String) {
@@ -2463,6 +2820,174 @@ fn read_cpu_stat() -> (u64, u64) {
 }
 
 // ---------------------------------------------------------------------------
+// Download queue
+// ---------------------------------------------------------------------------
+
+/// Start a pull thread for `req`. When it finishes, automatically dequeues and
+/// starts the next `PullRequest` in `GuiState::pull_queue`, if any.
+fn start_pull_thread(state: Arc<Mutex<GuiState>>, ctx: egui::Context, req: PullRequest) {
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    {
+        let mut s = state.lock().unwrap();
+        s.active_pull_name = Some(req.model_name.clone());
+        s.active_cancel = Some(Arc::clone(&cancel));
+        if let Some(m) = s.models.iter_mut().find(|m| m.name == req.model_name) {
+            m.status = ModelStatus::Pulling {
+                fraction: 0.0,
+                text: "Preparing…".to_string(),
+            };
+        }
+    }
+    ctx.request_repaint();
+
+    let cancel_thread = Arc::clone(&cancel);
+    thread::spawn(move || {
+        let name_cb = req.model_name.clone();
+        let state_cb = Arc::clone(&state);
+        let ctx_cb = ctx.clone();
+        let cancel_progress = Arc::clone(&cancel_thread);
+
+        let result = ollama::pull_model(
+            &req.ollama_base,
+            &req.ollama_tag,
+            &cancel_thread,
+            move |frac, text| {
+                let mut s = state_cb.lock().unwrap();
+                if let Some(m) = s.models.iter_mut().find(|m| m.name == name_cb) {
+                    m.status = ModelStatus::Pulling {
+                        fraction: frac,
+                        text: text.to_string(),
+                    };
+                }
+                drop(s);
+                ctx_cb.request_repaint();
+            },
+        );
+
+        let mut s = state.lock().unwrap();
+        s.active_pull_name = None;
+        s.active_cancel = None;
+        let cancelled = cancel_progress.load(Ordering::Relaxed);
+        if let Some(m) = s.models.iter_mut().find(|m| m.name == req.model_name) {
+            m.status = match result {
+                Ok(()) => ModelStatus::Available,
+                Err(_) if cancelled => ModelStatus::NotFound,
+                Err(e) => ModelStatus::PullError(e.to_string()),
+            };
+        }
+        let next = s.pull_queue.pop_front();
+        drop(s);
+
+        if let Some(next_req) = next {
+            start_pull_thread(state, ctx, next_req);
+        } else {
+            ctx.request_repaint();
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Log tail + stats
+// ---------------------------------------------------------------------------
+
+const LOG_MAX_LINES: usize = 200;
+
+fn start_log_tail(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
+    thread::spawn(move || {
+        use std::fs::File;
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+        let log_path = data_dir().join("litellm.log");
+        let db_path = data_dir().join("llm_stats.db");
+
+        // Open stats DB; if it fails, continue without stats.
+        let db = stats::StatsDb::open(&db_path).ok();
+
+        let mut last_offset: u64 = 0;
+
+        // Initial read: seek to near the end of the file to show recent lines.
+        if let Ok(mut file) = File::open(&log_path) {
+            if let Ok(meta) = file.metadata() {
+                let start = meta.len().saturating_sub(8192);
+                let _ = file.seek(SeekFrom::Start(start));
+            }
+            let reader = BufReader::new(&file);
+            let initial: Vec<String> = reader.lines().map_while(Result::ok).collect();
+            last_offset = file.stream_position().unwrap_or(0);
+            let mut s = state.lock().unwrap();
+            for line in initial {
+                push_log_line(&mut s, line);
+            }
+        }
+
+        // Poll loop: read new lines appended to the log file.
+        loop {
+            thread::sleep(Duration::from_secs(2));
+
+            let Ok(mut file) = File::open(&log_path) else { continue };
+            let Ok(meta) = file.metadata() else { continue };
+            let file_len = meta.len();
+
+            if file_len < last_offset {
+                // File was rotated / truncated.
+                last_offset = 0;
+            }
+            if file_len == last_offset {
+                continue;
+            }
+
+            let _ = file.seek(SeekFrom::Start(last_offset));
+            let reader = BufReader::new(&file);
+            let mut new_lines: Vec<String> = Vec::new();
+            for line in reader.lines().map_while(Result::ok) {
+                new_lines.push(line);
+            }
+            last_offset = file.stream_position().unwrap_or(file_len);
+
+            if new_lines.is_empty() {
+                continue;
+            }
+
+            let mut s = state.lock().unwrap();
+            for line in &new_lines {
+                // Error banner detection
+                if let Some(msg) = stats::detect_ollama_error(line) {
+                    s.ollama_error_banner = Some(msg);
+                }
+                push_log_line(&mut s, line.clone());
+            }
+
+            // Parse request records and write to SQLite.
+            if let Some(ref db) = db {
+                for line in &new_lines {
+                    if let Some(rec) = stats::parse_log_line(line) {
+                        let model_name = rec.model.clone();
+                        if db.record(&rec).is_ok() {
+                            if let Ok(st) = db.get_stats(&model_name) {
+                                s.model_stats.insert(model_name, st);
+                            }
+                        }
+                    }
+                }
+            }
+
+            drop(s);
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Append a line to the log buffer, capping at `LOG_MAX_LINES`.
+fn push_log_line(s: &mut GuiState, line: String) {
+    s.log_lines.push(line);
+    if s.log_lines.len() > LOG_MAX_LINES {
+        let excess = s.log_lines.len() - LOG_MAX_LINES;
+        s.log_lines.drain(..excess);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Background status polling
 // ---------------------------------------------------------------------------
 
@@ -2496,7 +3021,7 @@ fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context) {
     let api_ok = health::check_once(&proxy_url).unwrap_or(false);
 
     let ollama_ok = ollama::is_online(&ollama_base);
-    let local_models = if ollama_ok {
+    let local_models: Vec<ollama::LocalModel> = if ollama_ok {
         ollama::list_local_models(&ollama_base).unwrap_or_default()
     } else {
         vec![]
@@ -2530,23 +3055,65 @@ fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context) {
     s.prev_cpu_idle = cpu_idle;
     s.prev_cpu_total = cpu_total;
 
+    // Models that have a digest but haven't had an update check started yet.
+    let mut update_check_needed: Vec<(String, String, String)> = Vec::new();
+
     for m in s.models.iter_mut() {
         if matches!(m.status, ModelStatus::Pulling { .. } | ModelStatus::Deleting) {
             continue;
         }
-        m.status = if ollama_ok {
-            if local_models
-                .iter()
-                .any(|n| ollama::tag_matches(n, &m.ollama_model))
-            {
-                ModelStatus::Available
+        if ollama_ok {
+            if let Some(local) = local_models.iter().find(|n| ollama::tag_matches(&n.name, &m.ollama_model)) {
+                m.status = ModelStatus::Available;
+                m.size_bytes = local.size_bytes;
+                if m.digest != local.digest {
+                    m.digest = local.digest.clone();
+                    // Digest changed (fresh install or update) — re-check for updates.
+                    m.update_check_started = false;
+                    m.update_available = None;
+                }
             } else {
-                ModelStatus::NotFound
+                m.status = ModelStatus::NotFound;
+                m.size_bytes = 0;
             }
         } else {
-            ModelStatus::Unknown
-        };
+            m.status = ModelStatus::Unknown;
+        }
+
+        // Queue an update check for downloaded models that haven't been checked yet.
+        if !m.update_check_started
+            && !m.digest.is_empty()
+            && !m.ollama_model.starts_with("hf.co/")
+        {
+            m.update_check_started = true;
+            update_check_needed.push((
+                m.name.clone(),
+                m.ollama_model.clone(),
+                m.digest.clone(),
+            ));
+        }
     }
     drop(s);
+
+    // Spawn one lightweight thread per model that needs an update check.
+    for (name, ollama_model, local_digest) in update_check_needed {
+        let state2 = Arc::clone(state);
+        let ctx2 = ctx.clone();
+        thread::spawn(move || {
+            let (family, tag) = match ollama_model.find(':') {
+                Some(pos) => (ollama_model[..pos].to_string(), ollama_model[pos + 1..].to_string()),
+                None => (ollama_model.clone(), "latest".to_string()),
+            };
+            let remote_digest = ollama::fetch_manifest_digest(&family, &tag);
+            let update_available = remote_digest.map(|rd| rd != local_digest);
+            let mut s2 = state2.lock().unwrap();
+            if let Some(m) = s2.models.iter_mut().find(|m| m.name == name) {
+                m.update_available = update_available;
+            }
+            drop(s2);
+            ctx2.request_repaint();
+        });
+    }
+
     ctx.request_repaint();
 }

@@ -1,10 +1,10 @@
 # Roadmap — llm-manager
 
-## Current State (v0.2.0)
+## Current State (v0.5.0)
 
-Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, and a full CLI mirror of all GUI operations. 46-test suite covering all critical code paths; CI on Linux and macOS.
+Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, a live log pane with level and model filters, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), and Ollama error banners for CUDA/OOM/version-mismatch events. 67-test suite; CI on Linux and macOS.
 
-**Completed milestones:** M1 (v0.2.0).
+**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0).
 
 ---
 
@@ -44,7 +44,7 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 2 — Auth and API Security (v0.3.0)
+## Milestone 2 — Auth and API Security ✅ (v0.3.0)
 
 **Goal:** Replace the hardcoded `sk-local` API key with a real, user-configurable secret. The proxy is safe to expose on a local network without shipping a known default credential.
 
@@ -52,29 +52,31 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 | Task | Notes | Status |
 | --- | --- | --- |
-| Generate API key on first run | Random 32-byte hex key written to `config.toml` on `AppConfig::default_with_models()` if field is empty | todo |
-| Show API key in GUI | Display in Settings tab; masked by default with a reveal toggle | todo |
-| Copy-to-clipboard button | One-click copy next to the key field | todo |
-| Key rotation | "Regenerate" button in GUI; triggers `config.save` + LiteLLM restart | todo |
-| CLI: show key in `config show` | Print redacted key (first 8 chars + `…`) unless `--reveal` flag is passed | todo |
-| Propagate to LiteLLM config | `generate_litellm_yaml` writes `general_settings.master_key` from `AppConfig.api_key` | todo |
-| Per-model key scoping | Issue named virtual keys per model group in LiteLLM YAML; configure in GUI | todo |
-| Tests: key generation | `default_with_models()` produces a non-empty, unique key on each call | todo |
-| Tests: YAML propagation | `generate_litellm_yaml` includes `master_key` matching the config | todo |
+| Generate API key on first run | 48-char hex key (`rand::rng().random::<[u8; 24]>()`) written to `config.toml` via `ServerConfig::default()` | ✅ |
+| Show API key in GUI | Displayed in proxy controls bar and Settings section; masked by default with reveal toggle | ✅ |
+| Copy-to-clipboard button | `ui.ctx().copy_text(key)` next to key display in both locations | ✅ |
+| Key rotation | "Regenerate Key" button in Settings section; saves config and restarts LiteLLM if running | ✅ |
+| CLI: show key in `config show` | Prints `<8 chars>…` by default; `--reveal` flag prints full key | ✅ |
+| Propagate to LiteLLM config | `generate_litellm_yaml` uses `cfg.server.api_key` for `general_settings.master_key` | ✅ |
+| Per-model key scoping | Deferred to M5 — requires LiteLLM database backend and runtime virtual key API | deferred |
+| Tests: key generation | `generate_api_key_is_nonempty_and_unique` asserts 48-char length and two calls differ | ✅ |
+| Tests: YAML propagation | `generate_yaml_contains_master_key` asserts key matches config and `sk-local` is absent | ✅ |
+| Tests: backfill on load | `load_backfills_missing_api_key` verifies empty key is generated and persisted on load | ✅ |
+| Tests: round-trip | `config_round_trips_through_toml` asserts `api_key` survives TOML save/load | ✅ |
 
 **Acceptance criteria:**
 
-- No installation ships with `sk-local` as the active key unless the user explicitly sets it.
-- The GUI allows a non-technical user to find and copy their API key without editing TOML.
-- Rotating the key does not require manually restarting the proxy.
-- `cargo test` passes with zero failures on Linux and macOS.
-- `cargo clippy -- -D warnings` produces zero warnings.
+- No installation ships with `sk-local` as the active key unless the user explicitly sets it. ✅
+- The GUI allows a non-technical user to find and copy their API key without editing TOML. ✅
+- Rotating the key does not require manually restarting the proxy. ✅
+- `cargo test` passes with zero failures on Linux and macOS. ✅ (48/48)
+- `cargo clippy -- -D warnings` produces zero warnings. ✅
 - CI is green before the milestone version is tagged.
-- All new code introduced in this milestone is covered by unit or integration tests.
+- All new code introduced in this milestone is covered by unit or integration tests. ✅
 
 ---
 
-## Milestone 3 — Model Management Polish (v0.4.0)
+## Milestone 3 — Model Management Polish ✅ (v0.4.0)
 
 **Goal:** Users can see how much disk their models consume, know when updates are available, and queue multiple downloads without babysitting each one.
 
@@ -82,30 +84,31 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 | Task | Notes | Status |
 | --- | --- | --- |
-| Disk usage per model | Read from `GET /api/tags` `size` field; display in model card | todo |
-| Total disk usage indicator | Summed in the sidebar or status bar; formatted as GB | todo |
-| Model update detection | Compare local manifest digest from `GET /api/tags` against `HEAD registry.ollama.ai/v2/library/{model}/manifests/{tag}`; badge stale models | todo |
-| "Update available" badge | Yellow badge on model card when digest mismatch detected; click to pull latest | todo |
-| Bulk download queue | `pending_pulls: VecDeque<PullRequest>` in `GuiState`; one active pull at a time; queue depth shown in status bar | todo |
-| Queue UI | Draggable queue list in a sidebar or modal; remove pending items; pause active item | todo |
-| Download cancel | Send cancel signal to active pull thread; clean up partial data | todo |
-| Tests: digest comparison logic | Unit test for manifest digest parsing and comparison | todo |
-| Tests: queue ordering | Queue dequeue-on-completion logic tested without network | todo |
+| Disk usage per model | `LocalModel.size_bytes` parsed from `GET /api/tags` `size` field; shown in model card as `X.X GB` | ✅ |
+| Total disk usage indicator | Sum of `size_bytes` for all models shown in footer; updates every poll cycle | ✅ |
+| Model update detection | `fetch_manifest_digest` compares local digest (from `/api/tags`) with `Docker-Content-Digest` header from registry HEAD | ✅ |
+| "Update available" badge | `↑ Update` button on model card when `update_available == Some(true)`; click re-pulls latest | ✅ |
+| Bulk download queue | `pull_queue: VecDeque<PullRequest>` in `GuiState`; `start_pull_thread` dequeues automatically on completion; depth shown in footer | ✅ |
+| Queue UI | Queued models show "Queued" label + Dequeue button; no draggable list (deferred) | ✅ |
+| Download cancel | `active_cancel: Arc<AtomicBool>` in `GuiState`; Cancel button on active pull; thread checks flag between chunks | ✅ |
+| Tests: manifest digest | `fetch_manifest_digest_returns_header_value` and `_returns_none_on_404` with mockito | ✅ |
+| Tests: cancel mid-stream | `pull_model_cancel_flag_aborts_mid_stream`: flag set in progress callback; third chunk triggers abort | ✅ |
+| Tests: `list_local_models` | Updated to assert `size_bytes` and `digest` fields parse correctly | ✅ |
 
 **Acceptance criteria:**
 
-- Users can see total model storage without leaving the app.
-- Stale models are flagged automatically on every poll cycle.
-- A user can queue three models and walk away; they download sequentially without intervention.
-- Canceling a download does not leave the model in a broken partial state.
-- `cargo test` passes with zero failures on Linux and macOS.
-- `cargo clippy -- -D warnings` produces zero warnings.
+- Users can see total model storage without leaving the app. ✅
+- Stale models are flagged automatically after each successful poll populates digests. ✅
+- A user can queue multiple models and walk away; they download sequentially without intervention. ✅
+- Canceling a download does not leave the model in a broken partial state. ✅
+- `cargo test` passes with zero failures on Linux and macOS. ✅ (51/51)
+- `cargo clippy -- -D warnings` produces zero warnings. ✅
 - CI is green before the milestone version is tagged.
-- All new code introduced in this milestone is covered by unit or integration tests.
+- All new code introduced in this milestone is covered by unit or integration tests. ✅
 
 ---
 
-## Milestone 4 — Observability (v0.5.0)
+## Milestone 4 — Observability ✅ (v0.5.0)
 
 **Goal:** When something goes wrong — a slow response, a stalled request, an error — the user can diagnose it from inside the app without grepping log files or opening a terminal.
 
@@ -113,27 +116,27 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 | Task | Notes | Status |
 | --- | --- | --- |
-| Request log pane | Collapsible pane tailing `litellm.log`; auto-scroll; configurable line limit | todo |
-| Log level filter | Toggle filter buttons for INFO / WARNING / ERROR in the log pane | todo |
-| Model filter | Filter log pane to lines mentioning a specific configured model | todo |
-| Per-model stats (SQLite) | `llm_stats.db` in data dir; schema: `(model, date, requests, tokens_in, tokens_out, latency_ms_p50, latency_ms_p95)` | todo |
-| LiteLLM log parser | Background thread parses structured LiteLLM log lines; writes rows to SQLite | todo |
-| Stats display in model card | Request count, total tokens, p50/p95 latency shown below each configured model | todo |
-| Latency sparkline | Rolling sparkline of last N request latencies drawn with `egui::Painter` | todo |
-| Ollama error surfacing | Detect CUDA init failures, OOM events, version mismatch strings in Ollama log; show banner | todo |
-| Tests: log parser | Unit tests for parsing INFO, WARNING, ERROR log line formats | todo |
-| Tests: stats aggregation | SQLite insert + query round-trip; p50/p95 calculation | todo |
+| Request log pane | Collapsible pane tailing `litellm.log`; initial 8 KB tail + 2 s poll; `stick_to_bottom(true)` auto-scroll; capped at 200 lines | ✅ |
+| Log level filter | `LogLevel` enum (`All`/`Info`/`Warning`/`Error`); toggle buttons filter rendered lines via `classify_level` | ✅ |
+| Model filter | `log_model_filter` text field; case-insensitive substring match against each log line | ✅ |
+| Per-model stats (SQLite) | `llm_stats.db` in data dir; schema: `requests(id, model, ts, tokens_in, tokens_out, latency_ms)`; `StatsDb` in `src/stats.rs` | ✅ |
+| LiteLLM log parser | `start_log_tail` background thread: JSON-first then text-pattern parse via `parse_log_line`; records to SQLite; updates `GuiState.model_stats` | ✅ |
+| Stats display in model card | Request count, total tokens in/out, p50/p95 latency shown in model card Row 5 | ✅ |
+| Latency sparkline | `draw_sparkline(ui, latencies, width, height)` renders last ≤50 latencies as a polyline via `egui::Painter` | ✅ |
+| Ollama error surfacing | `detect_ollama_error` detects CUDA init, OOM (GPU context), version mismatch; `draw_ollama_error_banner` shows dismissable frame | ✅ |
+| Tests: log parser | 6 tests: JSON parse, `ollama/` prefix strip, text-pattern parse, no-match, `classify_level` (3 variants) | ✅ |
+| Tests: stats aggregation | `stats_db_record_and_query` (p50/p95 via nearest-rank), `stats_db_unknown_model_returns_zeros`, `model_names_lists_distinct_models`, 3 percentile unit tests, 3 `detect_ollama_error` tests | ✅ |
 
 **Acceptance criteria:**
 
-- Log pane updates live without the user refreshing or reopening the window.
-- Per-model stats persist across app restarts.
-- CUDA failures surface as a human-readable banner within one poll cycle.
-- All log parsing and stats logic is covered by unit tests.
-- `cargo test` passes with zero failures on Linux and macOS.
-- `cargo clippy -- -D warnings` produces zero warnings.
+- Log pane updates live without the user refreshing or reopening the window. ✅
+- Per-model stats persist across app restarts. ✅
+- CUDA failures surface as a human-readable banner within one poll cycle. ✅
+- All log parsing and stats logic is covered by unit tests. ✅
+- `cargo test` passes with zero failures on Linux and macOS. ✅ (67/67)
+- `cargo clippy -- -D warnings` produces zero warnings. ✅
 - CI is green before the milestone version is tagged.
-- All new code introduced in this milestone is covered by unit or integration tests.
+- All new code introduced in this milestone is covered by unit or integration tests. ✅
 
 ---
 
@@ -417,9 +420,9 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | Milestone | Version | Theme | Status |
 | --- | --- | --- | --- |
 | 1 — Test Foundation | v0.2.0 | Automated tests + CI | ✅ |
-| 2 — Auth and API Security | v0.3.0 | Real API keys | todo |
-| 3 — Model Management Polish | v0.4.0 | Disk, updates, queue | todo |
-| 4 — Observability | v0.5.0 | Log viewer, stats, latency | todo |
+| 2 — Auth and API Security | v0.3.0 | Real API keys | ✅ |
+| 3 — Model Management Polish | v0.4.0 | Disk, updates, queue | ✅ |
+| 4 — Observability | v0.5.0 | Log viewer, stats, latency | ✅ |
 | 5 — LiteLLM Admin Integration | v0.6.0 | Admin UI, SQLite backend | todo |
 | 6 — Distribution Packages | v0.7.0 | .deb, .dmg, .msi, Flatpak | todo |
 | 7 — Multi-Backend Support | v0.8.0 | llama.cpp, vLLM, LM Studio | todo |
