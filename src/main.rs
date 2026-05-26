@@ -5,6 +5,7 @@ mod health;
 mod ollama;
 mod process;
 mod setup;
+mod stats;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -71,7 +72,11 @@ enum Commands {
 #[derive(Subcommand)]
 enum ConfigCommands {
     /// Show the current configuration
-    Show,
+    Show {
+        /// Print the full API key instead of redacting it
+        #[arg(long)]
+        reveal: bool,
+    },
 
     /// Initialize default configuration (overwrites existing)
     Init,
@@ -142,7 +147,7 @@ fn main() -> Result<()> {
         Some(Commands::Status) => cmd_status(),
         Some(Commands::Logs { lines }) => cmd_logs(lines),
         Some(Commands::Config(sub)) => match sub {
-            ConfigCommands::Show => cmd_config_show(),
+            ConfigCommands::Show { reveal } => cmd_config_show(reveal),
             ConfigCommands::Init => cmd_config_init(),
             ConfigCommands::AddModel {
                 name,
@@ -233,14 +238,20 @@ fn cmd_logs(lines: usize) -> Result<()> {
     Ok(())
 }
 
-fn cmd_config_show() -> Result<()> {
+fn cmd_config_show(reveal: bool) -> Result<()> {
     let cfg = load_or_default()?;
+    let key_display = if reveal {
+        cfg.server.api_key.clone()
+    } else {
+        format!("{}…  (use --reveal to show full key)", &cfg.server.api_key[..8.min(cfg.server.api_key.len())])
+    };
     println!("{}", "=== llm-manager configuration ===".bold());
     println!("Config file : {}", config_path().display());
     println!(
-        "Proxy       : http://{}:{}/v1\n",
+        "Proxy       : http://{}:{}/v1",
         cfg.server.host, cfg.server.port
     );
+    println!("API key     : {}\n", key_display.yellow());
     println!("{}", "Models:".bold());
     for m in &cfg.models {
         println!(

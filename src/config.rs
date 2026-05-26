@@ -49,6 +49,10 @@ pub struct ServerConfig {
     pub host: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Bearer token required by the LiteLLM proxy (`master_key`).
+    /// Generated on first run and persisted in config.toml.
+    #[serde(default = "generate_api_key")]
+    pub api_key: String,
     /// Database URL for LiteLLM's admin UI. Defaults to a local SQLite file.
     /// Override with a PostgreSQL URL if SQLite is insufficient:
     ///   database_url = "postgresql://user:pass@localhost/litellm"
@@ -63,11 +67,19 @@ fn default_port() -> u16 {
     4000
 }
 
+/// Generates a cryptographically random 48-character hex key.
+pub fn generate_api_key() -> String {
+    use rand::Rng;
+    let bytes: [u8; 24] = rand::rng().random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             host: default_host(),
             port: default_port(),
+            api_key: generate_api_key(),
             database_url: None,
         }
     }
@@ -145,6 +157,11 @@ impl AppConfig {
         let mut cfg: Self =
             toml::from_str(&text).with_context(|| format!("Parsing config: {}", path.display()))?;
         cfg.backfill_size_hints();
+        // Generate a key and persist it if the loaded config had none.
+        if cfg.server.api_key.is_empty() {
+            cfg.server.api_key = generate_api_key();
+            let _ = cfg.save(path);
+        }
         Ok(cfg)
     }
 
@@ -194,7 +211,7 @@ pub fn generate_litellm_yaml(cfg: &AppConfig) -> Result<String> {
         .collect();
 
     let mut general_settings = serde_json::json!({
-        "master_key": "sk-local",
+        "master_key": cfg.server.api_key,
     });
     if let Some(db_url) = effective_db_url(&cfg.server) {
         general_settings["database_url"] = serde_json::Value::String(db_url);
@@ -300,6 +317,16 @@ mod tests {
         assert_eq!(cfg.server.host, "localhost");
         assert_eq!(cfg.server.port, 4000);
         assert!(cfg.server.database_url.is_none());
+        assert!(!cfg.server.api_key.is_empty(), "default api_key must not be empty");
+    }
+
+    #[test]
+    fn generate_api_key_is_nonempty_and_unique() {
+        let a = generate_api_key();
+        let b = generate_api_key();
+        assert!(!a.is_empty());
+        assert_ne!(a, b, "two generated keys must differ");
+        assert_eq!(a.len(), 48, "key should be 48 hex chars (24 bytes)");
     }
 
     #[test]
@@ -313,8 +340,23 @@ mod tests {
         let loaded = AppConfig::load(&path).unwrap();
         assert_eq!(loaded.models.len(), original.models.len());
         assert_eq!(loaded.server.port, original.server.port);
+        assert_eq!(loaded.server.api_key, original.server.api_key, "api_key must survive TOML round-trip");
         assert_eq!(loaded.models[0].name, original.models[0].name);
         assert_eq!(loaded.models[0].ollama_model, original.models[0].ollama_model);
+    }
+
+    #[test]
+    fn load_backfills_missing_api_key() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+
+        // Write a config with api_key explicitly empty
+        let mut cfg = AppConfig::default_with_models();
+        cfg.server.api_key = String::new();
+        cfg.save(&path).unwrap();
+
+        let loaded = AppConfig::load(&path).unwrap();
+        assert!(!loaded.server.api_key.is_empty(), "load() must backfill an empty api_key");
     }
 
     #[test]
@@ -342,6 +384,8 @@ mod tests {
         let cfg = AppConfig::default_with_models();
         let yaml = generate_litellm_yaml(&cfg).unwrap();
         assert!(yaml.contains("master_key"));
+        assert!(yaml.contains(&cfg.server.api_key), "YAML must contain the configured api_key");
+        assert!(!yaml.contains("sk-local"), "YAML must not contain the hardcoded fallback key");
     }
 
     #[test]
