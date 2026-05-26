@@ -1,10 +1,10 @@
 # Roadmap — llm-manager
 
-## Current State (v0.5.0)
+## Current State (v0.6.0)
 
-Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, a live log pane with level and model filters, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), and Ollama error banners for CUDA/OOM/version-mismatch events. 67-test suite; CI on Linux and macOS.
+Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, a live log pane with level and model filters, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), Ollama error banners for CUDA/OOM/version-mismatch events, and a live admin UI health indicator with one-click open, SQLite or PostgreSQL database URL, and a "Use local SQLite" quick-fill button. 69-test suite; CI on Linux and macOS.
 
-**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0).
+**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0).
 
 ---
 
@@ -140,7 +140,7 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 5 — LiteLLM Admin Integration (v0.6.0)
+## Milestone 5 — LiteLLM Admin Integration ✅ (v0.6.0)
 
 **Goal:** Expose LiteLLM's built-in admin UI and lower the barrier to its PostgreSQL requirement.
 
@@ -148,20 +148,20 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 | Task | Notes | Status |
 | --- | --- | --- |
-| "Open Admin UI" button | Opens `http://localhost:{port}/ui` in the default browser; disabled with tooltip when LiteLLM is stopped | todo |
-| PostgreSQL config UI | Optional `database_url` field in Settings; shown with a note that it enables the full admin UI | todo |
-| SQLite LiteLLM backend | Research LiteLLM's `--database_url sqlite:///…` support; document whether it enables the admin UI subset | todo |
-| Admin UI health indicator | Poll `/ui` endpoint; show green/yellow badge in the main toolbar | todo |
-| Admin UI docs | In-app tooltip explaining what the admin UI provides and what requires PostgreSQL | todo |
+| "Open Admin UI" button | `add_enabled(running, Button::new("Open UI"))` with `on_disabled_hover_text`; disabled when proxy is stopped | ✅ |
+| PostgreSQL config UI | `DATABASE_URL` text field in proxy controls; `save_db_url()` persists to `config.toml` and hot-reloads config; `generate_litellm_yaml` injects it into `general_settings` | ✅ |
+| SQLite LiteLLM backend | `sqlite:///path` accepted in same `database_url` field; "Use local SQLite" button quick-fills `data_dir()/litellm.db`; tooltip notes SQLite enables usage stats while virtual keys require PostgreSQL | ✅ |
+| Admin UI health indicator | `health::check_admin_ui` polls `GET /ui`; `admin_ui_healthy: bool` in `GuiState` updated every poll; LED next to "Open UI" button: green = live, yellow = db configured but not yet healthy, grey = no db | ✅ |
+| Admin UI docs | Hover tooltip on "Use local SQLite" explains SQLite vs PostgreSQL; status label updates dynamically ("Admin UI live", "configured — start proxy", "disabled — configure a database URL") | ✅ |
 
 **Acceptance criteria:**
 
-- A user with no database can open a minimal admin UI or receive a clear explanation of what requires PostgreSQL.
-- The admin UI button is always visible but clearly disabled when the proxy is not running.
-- `cargo test` passes with zero failures on Linux and macOS.
-- `cargo clippy -- -D warnings` produces zero warnings.
+- A user with no database can open a minimal admin UI or receive a clear explanation of what requires PostgreSQL. ✅
+- The admin UI button is always visible but clearly disabled when the proxy is not running. ✅
+- `cargo test` passes with zero failures on Linux and macOS. ✅ (69/69)
+- `cargo clippy -- -D warnings` produces zero warnings. ✅
 - CI is green before the milestone version is tagged.
-- All new code introduced in this milestone is covered by unit or integration tests.
+- All new code introduced in this milestone is covered by unit or integration tests. ✅
 
 ---
 
@@ -423,7 +423,7 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | 2 — Auth and API Security | v0.3.0 | Real API keys | ✅ |
 | 3 — Model Management Polish | v0.4.0 | Disk, updates, queue | ✅ |
 | 4 — Observability | v0.5.0 | Log viewer, stats, latency | ✅ |
-| 5 — LiteLLM Admin Integration | v0.6.0 | Admin UI, SQLite backend | todo |
+| 5 — LiteLLM Admin Integration | v0.6.0 | Admin UI, SQLite backend | ✅ |
 | 6 — Distribution Packages | v0.7.0 | .deb, .dmg, .msi, Flatpak | todo |
 | 7 — Multi-Backend Support | v0.8.0 | llama.cpp, vLLM, LM Studio | todo |
 | 8 — MCP Server Management | v0.9.0 | Health checks, auto-discover | todo |

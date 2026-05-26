@@ -126,6 +126,8 @@ pub struct GuiState {
     pub hf_search_error: Option<String>,
     pub hf_popular: Vec<HfResultEntry>,
     pub hf_popular_loaded: bool,
+    // Admin UI health (true = GET /ui returned 200 on the last poll)
+    pub admin_ui_healthy: bool,
     // Log pane (updated by log-tail thread)
     pub log_lines: Vec<String>,
     // Per-model request stats (updated by log-tail thread from SQLite)
@@ -195,6 +197,7 @@ impl GuiState {
             hf_search_error: None,
             hf_popular: Vec::new(),
             hf_popular_loaded: false,
+            admin_ui_healthy: false,
             log_lines: Vec::new(),
             model_stats: HashMap::new(),
             ollama_error_banner: None,
@@ -748,10 +751,10 @@ fn already_configured(config: &AppConfig, ollama_tag: &str) -> bool {
 
 impl LLMManagerApp {
     fn draw_proxy_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (running, starting, stopping, proxy_url) = {
+        let (running, starting, stopping, proxy_url, admin_ui_healthy) = {
             let s = self.state.lock().unwrap();
             let url = format!("http://{}:{}", s.proxy_host, s.proxy_port);
-            (s.litellm_pid_alive, s.litellm_starting, s.litellm_stopping, url)
+            (s.litellm_pid_alive, s.litellm_starting, s.litellm_stopping, url, s.admin_ui_healthy)
         };
 
         let ui_url = format!("{proxy_url}/ui");
@@ -782,8 +785,17 @@ impl LLMManagerApp {
                     self.do_restart(ctx.clone());
                 }
                 ui.separator();
-                if ui.button("Open UI").clicked() {
+                let open_ui_btn = ui.add_enabled(running, egui::Button::new("Open UI"))
+                    .on_disabled_hover_text("Start the proxy to open the admin UI");
+                if open_ui_btn.clicked() {
                     let _ = open::that(&ui_url);
+                }
+                if admin_ui_healthy {
+                    led(ui, Color32::GREEN);
+                } else if has_db {
+                    led_off(ui, Color32::YELLOW);
+                } else {
+                    led_off(ui, Color32::GRAY);
                 }
                 if ui.button("API Docs").clicked() {
                     let _ = open::that(&docs_url);
@@ -813,51 +825,59 @@ impl LLMManagerApp {
             });
 
             ui.add_space(2.0);
-            if has_db {
-                ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
+                if admin_ui_healthy {
                     led(ui, Color32::GREEN);
-                    ui.label(RichText::new("PostgreSQL configured — admin UI enabled").small());
-                });
-            } else {
-                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Admin UI live — open it with the button above").small());
+                } else if has_db {
                     led_off(ui, Color32::YELLOW);
-                    ui.label(
-                        RichText::new(
-                            "Admin UI (/ui) needs PostgreSQL — configure below to enable",
-                        )
-                        .small()
-                        .weak(),
-                    );
-                });
+                    let kind = if self.db_url.starts_with("sqlite") { "SQLite" } else { "PostgreSQL" };
+                    ui.label(RichText::new(format!("{kind} configured — start proxy to activate admin UI")).small().weak());
+                } else {
+                    led_off(ui, Color32::GRAY);
+                    ui.label(RichText::new("Admin UI disabled — configure a database URL below").small().weak());
+                }
+            });
+            {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("DATABASE_URL:").small());
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.db_url)
-                            .hint_text("postgresql://user:pass@localhost/litellm")
+                            .hint_text("postgresql://user:pass@localhost/litellm  or  sqlite:///path/litellm.db")
                             .desired_width(340.0)
                             .font(egui::TextStyle::Monospace),
                     );
                     if resp.lost_focus() && !self.db_url.is_empty() {
                         self.save_db_url();
                     }
-                    if ui
-                        .add_enabled(!self.db_url.is_empty(), egui::Button::new("Save"))
-                        .clicked()
-                    {
+                    if ui.add_enabled(!self.db_url.is_empty(), egui::Button::new("Save")).clicked() {
                         self.save_db_url();
                     }
                 });
-                ui.label(
-                    RichText::new(
-                        "Quick start:  docker run -d --name litellm-db \
-                         -e POSTGRES_PASSWORD=litellm -e POSTGRES_DB=litellm \
-                         -p 5432:5432 postgres:16",
-                    )
-                    .small()
-                    .weak()
-                    .monospace(),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Quick:").small().weak());
+                    let sqlite_path = data_dir().join("litellm.db");
+                    let sqlite_url = format!("sqlite:///{}", sqlite_path.display());
+                    if ui.small_button("Use local SQLite")
+                        .on_hover_text(format!("Fills in {sqlite_url}\nEnables usage stats; virtual keys require PostgreSQL"))
+                        .clicked()
+                    {
+                        self.db_url = sqlite_url;
+                        self.save_db_url();
+                    }
+                    ui.label(RichText::new("·").small().weak());
+                    ui.label(
+                        RichText::new(
+                            "PostgreSQL: docker run -d --name litellm-db \
+                             -e POSTGRES_PASSWORD=litellm -e POSTGRES_DB=litellm \
+                             -p 5432:5432 postgres:16",
+                        )
+                        .small()
+                        .weak()
+                        .monospace(),
+                    );
+                });
             }
         });
     }
@@ -3019,6 +3039,7 @@ fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context) {
             .unwrap_or(false)
     };
     let api_ok = health::check_once(&proxy_url).unwrap_or(false);
+    let admin_ui_ok = if api_ok { health::check_admin_ui(&proxy_url) } else { false };
 
     let ollama_ok = ollama::is_online(&ollama_base);
     let local_models: Vec<ollama::LocalModel> = if ollama_ok {
@@ -3040,6 +3061,7 @@ fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context) {
     let mut s = state.lock().unwrap();
     s.litellm_pid_alive = pid_alive;
     s.litellm_api_ok = api_ok;
+    s.admin_ui_healthy = admin_ui_ok;
     s.ollama_online = ollama_ok;
     s.ollama_loaded = loaded_models;
     if gpu_info.is_some() {
