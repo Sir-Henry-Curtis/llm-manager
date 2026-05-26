@@ -12,6 +12,20 @@ struct TagsResponse {
 #[derive(Deserialize)]
 struct OllamaTag {
     name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    digest: String,
+}
+
+/// A model present in the local Ollama library.
+#[derive(Debug, Clone)]
+pub struct LocalModel {
+    pub name: String,
+    /// Disk footprint in bytes as reported by Ollama's /api/tags.
+    pub size_bytes: u64,
+    /// Content-digest of the local manifest (e.g. "sha256:abc123…").
+    pub digest: String,
 }
 
 fn client(timeout_secs: u64) -> reqwest::blocking::Client {
@@ -219,12 +233,43 @@ pub fn is_online(base: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn list_local_models(base: &str) -> Result<Vec<String>> {
+pub fn list_local_models(base: &str) -> Result<Vec<LocalModel>> {
     let resp: TagsResponse = client(5)
         .get(format!("{}/api/tags", base))
         .send()?
         .json()?;
-    Ok(resp.models.into_iter().map(|m| m.name).collect())
+    Ok(resp
+        .models
+        .into_iter()
+        .map(|m| LocalModel {
+            name: m.name,
+            size_bytes: m.size,
+            digest: m.digest,
+        })
+        .collect())
+}
+
+/// Returns the `Docker-Content-Digest` header value from a registry manifest HEAD
+/// request, or `None` on network error, non-success status, or missing header.
+pub fn fetch_manifest_digest(model_name: &str, tag: &str) -> Option<String> {
+    fetch_manifest_digest_at("https://registry.ollama.ai", model_name, tag)
+}
+
+fn fetch_manifest_digest_at(registry_base: &str, model_name: &str, tag: &str) -> Option<String> {
+    let resp = client(8)
+        .head(format!(
+            "{}/v2/library/{}/manifests/{}",
+            registry_base, model_name, tag
+        ))
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.headers()
+        .get("Docker-Content-Digest")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
 }
 
 /// Delete a model from the local Ollama library.
@@ -239,10 +284,20 @@ pub fn delete_model(base: &str, model: &str) -> Result<()> {
 
 /// Pull a model from the Ollama registry, calling `on_progress(fraction 0..=1, status_text)`
 /// for each progress update from the streaming API.
-pub fn pull_model<F>(base: &str, model: &str, mut on_progress: F) -> Result<()>
+///
+/// Setting `cancel` to `true` between chunks aborts the pull and returns an error
+/// whose message contains "cancelled".
+pub fn pull_model<F>(
+    base: &str,
+    model: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: F,
+) -> Result<()>
 where
     F: FnMut(f32, &str),
 {
+    use std::sync::atomic::Ordering;
+
     let response = client(3600)
         .post(format!("{}/api/pull", base))
         .json(&serde_json::json!({ "model": model, "stream": true }))
@@ -251,6 +306,9 @@ where
 
     let reader = std::io::BufReader::new(response);
     for line in reader.lines() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow::anyhow!("cancelled"));
+        }
         let line = line?;
         if line.is_empty() {
             continue;
@@ -668,13 +726,16 @@ mod tests {
             .mock("GET", "/api/tags")
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"models":[{"name":"llama3:8b"},{"name":"phi4-mini:latest"}]}"#)
+            .with_body(r#"{"models":[{"name":"llama3:8b","size":4831838208,"digest":"sha256:abc"},{"name":"phi4-mini:latest","size":0,"digest":""}]}"#)
             .create();
 
         let models = list_local_models(&server.url()).unwrap();
         assert_eq!(models.len(), 2);
-        assert!(models.contains(&"llama3:8b".to_string()));
-        assert!(models.contains(&"phi4-mini:latest".to_string()));
+        assert!(models.iter().any(|m| m.name == "llama3:8b"));
+        assert!(models.iter().any(|m| m.name == "phi4-mini:latest"));
+        let llama = models.iter().find(|m| m.name == "llama3:8b").unwrap();
+        assert_eq!(llama.size_bytes, 4831838208);
+        assert_eq!(llama.digest, "sha256:abc");
     }
 
     #[test]
@@ -722,12 +783,65 @@ mod tests {
             .with_body(body)
             .create();
 
+        let cancel = std::sync::atomic::AtomicBool::new(false);
         let mut fractions: Vec<f32> = vec![];
-        pull_model(&server.url(), "test-model", |f, _| fractions.push(f)).unwrap();
+        pull_model(&server.url(), "test-model", &cancel, |f, _| fractions.push(f)).unwrap();
 
         assert!(fractions.contains(&0.5));
         // final "complete" callback always fires at 1.0
         assert_eq!(*fractions.last().unwrap(), 1.0);
+    }
+
+    #[test]
+    fn pull_model_cancel_flag_aborts_mid_stream() {
+        let mut server = mockito::Server::new();
+        // Three lines: cancel is set during line-2 callback; line-3 triggers the check.
+        let body = concat!(
+            "{\"status\":\"pulling manifest\"}\n",
+            "{\"status\":\"downloading\",\"completed\":100,\"total\":1000}\n",
+            "{\"status\":\"downloading\",\"completed\":200,\"total\":1000}\n",
+        );
+        let _m = server
+            .mock("POST", "/api/pull")
+            .with_status(200)
+            .with_body(body)
+            .create();
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = pull_model(&server.url(), "test-model", &cancel, |f, _| {
+            if f > 0.0 {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+
+    // --- Manifest digest (integration, mockito) ---
+
+    #[test]
+    fn fetch_manifest_digest_returns_header_value() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("HEAD", "/v2/library/llama3/manifests/8b")
+            .with_status(200)
+            .with_header("Docker-Content-Digest", "sha256:deadbeef")
+            .create();
+
+        let digest = fetch_manifest_digest_at(&server.url(), "llama3", "8b");
+        assert_eq!(digest, Some("sha256:deadbeef".to_string()));
+    }
+
+    #[test]
+    fn fetch_manifest_digest_returns_none_on_404() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("HEAD", "/v2/library/unknown/manifests/8b")
+            .with_status(404)
+            .create();
+
+        let digest = fetch_manifest_digest_at(&server.url(), "unknown", "8b");
+        assert!(digest.is_none());
     }
 
     // --- Registry availability (integration, mockito) ---
