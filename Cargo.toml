@@ -1,6 +1,6 @@
 [package]
 name = "llm-manager"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Native desktop manager for LiteLLM + Ollama — GPU-aware model browser, proxy lifecycle, and MCP server configuration in one binary"
 authors = ["jlbrian7 <jlbrian7@gmail.com>"]
@@ -48,6 +48,14 @@ dirs = "5"
 rand = "0.9"
 rusqlite = { version = "0.31", features = ["bundled"] }
 egui = "0.33.3"
+
+# Cross-platform CPU + system stats (replaces Linux-only /proc/stat parser)
+sysinfo = "0.32"
+
+# Structured application logging to a rolling file
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
 
 # GUI — eframe backend selection is platform-specific
 [target.'cfg(target_os = "linux")'.dependencies]

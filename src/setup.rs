@@ -6,10 +6,295 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 use tar::Archive;
 
 use crate::config::{data_dir, exe, venv_bin_dir, venv_dir};
+
+// ---------------------------------------------------------------------------
+// Component status
+// ---------------------------------------------------------------------------
+
+/// Health and version information for one managed component.
+#[derive(Debug, Clone)]
+pub struct ComponentInfo {
+    pub is_ok: bool,
+    /// Version string reported by the component, or empty if not installed.
+    pub version: String,
+}
+
+/// Aggregate status of all components llm-manager depends on.
+#[derive(Debug, Clone)]
+pub struct ComponentStatus {
+    pub uv: ComponentInfo,
+    pub venv_python: ComponentInfo,
+    pub litellm: ComponentInfo,
+    pub ollama: ComponentInfo,
+}
+
+impl ComponentStatus {
+    /// True when the three required components (uv, venv, LiteLLM) are all
+    /// present.  Ollama is checked separately; its absence is a warning, not
+    /// a hard failure.
+    #[allow(dead_code)]
+    pub fn all_required_ok(&self) -> bool {
+        self.uv.is_ok && self.venv_python.is_ok && self.litellm.is_ok
+    }
+
+    /// Names of every component (including Ollama) that is not ok.
+    pub fn missing(&self) -> Vec<&str> {
+        let mut v = Vec::new();
+        if !self.uv.is_ok        { v.push("uv"); }
+        if !self.venv_python.is_ok { v.push("Python venv"); }
+        if !self.litellm.is_ok   { v.push("LiteLLM"); }
+        if !self.ollama.is_ok    { v.push("Ollama"); }
+        v
+    }
+}
+
+/// Check each component independently and return the aggregate status.
+/// This is safe to call from a background thread.
+pub fn component_status() -> ComponentStatus {
+    ComponentStatus {
+        uv: check_uv_component(),
+        venv_python: check_venv_python_component(),
+        litellm: check_litellm_component(),
+        ollama: check_ollama_component(),
+    }
+}
+
+fn version_of(cmd: &Path, arg: &str) -> String {
+    Command::new(cmd)
+        .arg(arg)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()
+        .map(|o| {
+            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if out.is_empty() {
+                String::from_utf8_lossy(&o.stderr).trim().to_string()
+            } else {
+                out
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn check_uv_component() -> ComponentInfo {
+    let path = data_dir().join(exe("uv"));
+    if path.exists() {
+        ComponentInfo { is_ok: true, version: version_of(&path, "--version") }
+    } else {
+        ComponentInfo { is_ok: false, version: String::new() }
+    }
+}
+
+fn check_venv_python_component() -> ComponentInfo {
+    let path = venv_bin_dir().join(exe("python"));
+    if path.exists() {
+        ComponentInfo { is_ok: true, version: version_of(&path, "--version") }
+    } else {
+        ComponentInfo { is_ok: false, version: String::new() }
+    }
+}
+
+fn check_litellm_component() -> ComponentInfo {
+    let path = venv_bin_dir().join(exe("litellm"));
+    if path.exists() {
+        ComponentInfo { is_ok: true, version: version_of(&path, "--version") }
+    } else {
+        ComponentInfo { is_ok: false, version: String::new() }
+    }
+}
+
+fn check_ollama_component() -> ComponentInfo {
+    let is_ok = ollama_installed();
+    let version = if is_ok {
+        let cmd = ollama_cmd();
+        Command::new(cmd)
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
+    ComponentInfo { is_ok, version }
+}
+
+// ---------------------------------------------------------------------------
+// Subprocess helper — piped I/O + stdin slot
+// ---------------------------------------------------------------------------
+
+/// Spawn `cmd` with piped stdout, stderr, and stdin.  Lines from stdout and
+/// stderr are forwarded to `log` in background threads.  The stdin write-end
+/// is placed into `stdin_slot` so the GUI input bar can send text to the
+/// process; it is cleared when the process exits.  Blocks until the process
+/// finishes and all I/O threads have joined.
+pub fn spawn_logged_cmd<F>(
+    cmd: &mut Command,
+    stdin_slot: &Arc<Mutex<Option<SyncSender<String>>>>,
+    log: &F,
+) -> Result<std::process::ExitStatus>
+where
+    F: Fn(String) + Send + Clone + 'static,
+{
+    use std::io::{BufRead, BufReader, Write};
+
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::piped());
+
+    let mut child = cmd.spawn().context("Spawning subprocess")?;
+
+    // Install stdin channel.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(32);
+    *stdin_slot.lock().unwrap() = Some(tx);
+
+    let child_stdin = child.stdin.take();
+    let stdin_thread = std::thread::spawn(move || {
+        if let Some(mut stdin) = child_stdin {
+            while let Ok(line) = rx.recv() {
+                let _ = writeln!(stdin, "{line}");
+            }
+        }
+    });
+
+    // stdout thread
+    let log_out = log.clone();
+    let t_out = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                log_out(line);
+            }
+        })
+    });
+
+    // stderr thread (merged into same log channel)
+    let log_err = log.clone();
+    let t_err = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                log_err(line);
+            }
+        })
+    });
+
+    let status = child.wait().context("Waiting for subprocess")?;
+
+    // Drop sender → stdin thread finishes.
+    *stdin_slot.lock().unwrap() = None;
+    let _ = stdin_thread.join();
+    if let Some(t) = t_out { let _ = t.join(); }
+    if let Some(t) = t_err { let _ = t.join(); }
+
+    Ok(status)
+}
+
+// ---------------------------------------------------------------------------
+// Targeted repair — only re-installs missing components
+// ---------------------------------------------------------------------------
+
+/// Re-run only the setup steps whose components are currently missing.
+/// Output is forwarded line-by-line through `log`.  The subprocess stdin slot
+/// is wired so the user can respond to interactive prompts via the GUI.
+pub fn repair_missing<F>(
+    stdin_slot: &Arc<Mutex<Option<SyncSender<String>>>>,
+    log: F,
+) -> Result<()>
+where
+    F: Fn(String) + Send + Clone + 'static,
+{
+    fs::create_dir_all(data_dir())?;
+
+    let status = component_status();
+    let uv_path = data_dir().join(exe("uv"));
+
+    // --- uv ---
+    if !status.uv.is_ok {
+        log("Installing uv…".to_string());
+        ensure_uv().map_err(|e| { log(format!("✗ uv install failed: {e}")); e })?;
+        log("✓ uv ready".to_string());
+    }
+
+    // --- Python venv ---
+    if !status.venv_python.is_ok && uv_path.exists() {
+        let venv = venv_dir();
+        if venv.exists() {
+            log("Removing broken virtual environment…".to_string());
+            fs::remove_dir_all(&venv).context("Removing broken venv")?;
+        }
+        log("Creating Python virtual environment…".to_string());
+        let mut cmd = Command::new(&uv_path);
+        cmd.args(["venv", venv.to_str().unwrap()]);
+        let s = spawn_logged_cmd(&mut cmd, stdin_slot, &log)
+            .context("Running `uv venv`")?;
+        if !s.success() {
+            bail!("`uv venv` exited {:?}", s.code());
+        }
+        log("✓ Python virtual environment created".to_string());
+    }
+
+    // --- LiteLLM ---
+    if !status.litellm.is_ok && uv_path.exists() {
+        let python = venv_bin_dir().join(exe("python"));
+        log("Installing LiteLLM + Prisma…".to_string());
+        let mut cmd = Command::new(&uv_path);
+        cmd.args([
+            "pip", "install",
+            "--python", python.to_str().unwrap(),
+            "litellm[proxy]", "prisma",
+        ]);
+        let s = spawn_logged_cmd(&mut cmd, stdin_slot, &log)
+            .context("Running `uv pip install`")?;
+        if !s.success() {
+            bail!("`uv pip install litellm[proxy]` exited {:?}", s.code());
+        }
+        log("✓ LiteLLM installed".to_string());
+
+        // Prisma client generation
+        let schema = prisma_schema_path();
+        if schema.exists() {
+            log("Generating Prisma client…".to_string());
+            let schema_dir = schema.parent().unwrap();
+            let prisma_bin = venv_bin_dir().join(exe("prisma"));
+            let path_env = prepend_venv_to_path();
+            let mut cmd = Command::new(&prisma_bin);
+            cmd.arg("generate")
+                .arg("--schema").arg(&schema)
+                .current_dir(schema_dir)
+                .env("PATH", &path_env);
+            let s = spawn_logged_cmd(&mut cmd, stdin_slot, &log)
+                .context("Running `prisma generate`")?;
+            if s.success() {
+                log("✓ Prisma client generated".to_string());
+            } else {
+                log("! prisma generate failed — DB admin UI won't work, API is fine".to_string());
+            }
+        }
+    }
+
+    // --- Ollama ---
+    if !status.ollama.is_ok {
+        log("Installing Ollama…".to_string());
+        match install_ollama_silent() {
+            Ok(()) => log("✓ Ollama installed".to_string()),
+            Err(e) => log(format!(
+                "! Ollama install failed: {e} — install manually from https://ollama.com"
+            )),
+        }
+    }
+
+    Ok(())
+}
 
 // uv version bundled by this binary
 const UV_VERSION: &str = "0.7.6";
@@ -56,96 +341,98 @@ pub fn run_setup(force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Setup variant for the GUI: calls `log` at each step so the UI can display progress.
-pub fn run_setup_logged<F: Fn(&str)>(force: bool, log: F) -> Result<()> {
+/// Setup variant for the GUI: streams every subprocess line to `log` in real
+/// time so the console pane displays progress as it happens.
+///
+/// `stdin_slot` is wired to each subprocess's stdin so the user can respond to
+/// interactive prompts (e.g. package manager licence agreements) via the GUI
+/// input bar without the process hanging.
+pub fn run_setup_logged<F>(
+    force: bool,
+    stdin_slot: &Arc<Mutex<Option<SyncSender<String>>>>,
+    log: F,
+) -> Result<()>
+where
+    F: Fn(String) + Send + Clone + 'static,
+{
     if is_ready() && !force {
-        log("Already set up — use force to reinstall.");
+        log("Already set up — use force to reinstall.".to_string());
         return Ok(());
     }
 
     fs::create_dir_all(data_dir())?;
 
-    log("Downloading uv package manager...");
+    log("Downloading uv package manager…".to_string());
     let uv_path = ensure_uv().map_err(|e| {
-        log(&format!("✗ Failed to download uv: {e}"));
+        log(format!("✗ Failed to download uv: {e}"));
         e
     })?;
-    log("✓ uv ready");
+    log("✓ uv ready".to_string());
 
     let venv = venv_dir();
     if venv.exists() {
-        log("Removing existing virtual environment...");
+        log("Removing existing virtual environment…".to_string());
         fs::remove_dir_all(&venv).context("Removing existing venv")?;
     }
 
-    log("Creating Python virtual environment...");
-    let status = Command::new(&uv_path)
-        .args(["venv", venv.to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+    log("Creating Python virtual environment…".to_string());
+    let mut cmd = Command::new(&uv_path);
+    cmd.args(["venv", venv.to_str().unwrap()]);
+    let s = spawn_logged_cmd(&mut cmd, stdin_slot, &log)
         .context("Running `uv venv`")?;
-    if !status.success() {
-        let msg = format!("`uv venv` failed with exit {:?}", status.code());
-        log(&format!("✗ {msg}"));
+    if !s.success() {
+        let msg = format!("`uv venv` failed with exit {:?}", s.code());
+        log(format!("✗ {msg}"));
         bail!(msg);
     }
-    log("✓ Virtual environment created");
+    log("✓ Virtual environment created".to_string());
 
-    log("Installing LiteLLM + Prisma — this may take a few minutes...");
+    log("Installing LiteLLM + Prisma — this may take a few minutes…".to_string());
     let python_path = venv_bin_dir().join(exe("python"));
-    let status = Command::new(&uv_path)
-        .args([
-            "pip",
-            "install",
-            "--python",
-            python_path.to_str().unwrap(),
-            "litellm[proxy]",
-            "prisma",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+    let mut cmd = Command::new(&uv_path);
+    cmd.args([
+        "pip", "install",
+        "--python", python_path.to_str().unwrap(),
+        "litellm[proxy]", "prisma",
+    ]);
+    let s = spawn_logged_cmd(&mut cmd, stdin_slot, &log)
         .context("Running `uv pip install litellm[proxy] prisma`")?;
-    if !status.success() {
-        let msg = format!("`uv pip install` failed with exit {:?}", status.code());
-        log(&format!("✗ {msg}"));
+    if !s.success() {
+        let msg = format!("`uv pip install` failed with exit {:?}", s.code());
+        log(format!("✗ {msg}"));
         bail!(msg);
     }
-    log("✓ LiteLLM + Prisma installed");
+    log("✓ LiteLLM + Prisma installed".to_string());
 
     // Generate Prisma client binaries (needed for DB/UI support)
     let schema = prisma_schema_path();
     if schema.exists() {
-        log("Generating Prisma client (one-time download)...");
+        log("Generating Prisma client (one-time download)…".to_string());
         let schema_dir = schema.parent().unwrap();
         let prisma_bin = venv_bin_dir().join(exe("prisma"));
         let path_env = prepend_venv_to_path();
-        let status = Command::new(&prisma_bin)
-            .arg("generate")
-            .arg("--schema")
-            .arg(&schema)
+        let mut cmd = Command::new(&prisma_bin);
+        cmd.arg("generate")
+            .arg("--schema").arg(&schema)
             .current_dir(schema_dir)
-            .env("PATH", &path_env)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .env("PATH", &path_env);
+        let s = spawn_logged_cmd(&mut cmd, stdin_slot, &log)
             .context("Running `prisma generate`")?;
-        if status.success() {
-            log("✓ Prisma client generated");
+        if s.success() {
+            log("✓ Prisma client generated".to_string());
         } else {
-            log("! prisma generate failed — API works, but DB admin UI won't be available");
+            log("! prisma generate failed — API works, but DB admin UI won't be available".to_string());
         }
     }
 
-    log("Checking Ollama installation...");
+    log("Checking Ollama installation…".to_string());
     if ollama_installed() {
-        log("✓ Ollama already installed");
+        log("✓ Ollama already installed".to_string());
     } else {
-        log("Installing Ollama...");
+        log("Installing Ollama…".to_string());
         match install_ollama_silent() {
-            Ok(()) => log("✓ Ollama installed"),
-            Err(e) => log(&format!(
+            Ok(()) => log("✓ Ollama installed".to_string()),
+            Err(e) => log(format!(
                 "! Ollama install failed: {e} — install manually from https://ollama.com"
             )),
         }

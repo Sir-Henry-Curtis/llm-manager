@@ -1,4 +1,5 @@
 use crate::config::{config_path, data_dir, AppConfig, McpServerConfig, ModelConfig};
+use crate::console::ConsolePane;
 use crate::{gpu, health, ollama, process, setup, stats};
 use crate::process::process_alive;
 use egui::{Align, Color32, Layout, RichText};
@@ -85,7 +86,6 @@ pub struct GuiState {
     pub litellm_stopping: bool,
     pub setup_ready: bool,
     pub setup_in_progress: bool,
-    pub setup_log: Vec<String>,
     pub ollama_online: bool,
     pub models: Vec<ModelUiState>,
     pub proxy_host: String,
@@ -93,10 +93,8 @@ pub struct GuiState {
     // GPU / loaded models (updated every poll cycle)
     pub gpu_info: Option<gpu::GpuInfo>,
     pub ollama_loaded: Vec<ollama::LoadedModel>,
-    // CPU usage (0.0–1.0), updated every poll cycle
+    // CPU usage (0.0–1.0), updated every poll cycle via sysinfo
     pub cpu_usage: f32,
-    prev_cpu_idle: u64,
-    prev_cpu_total: u64,
     // Registry search
     pub search_query_buf: String,
     pub search_trigger: bool,
@@ -128,12 +126,16 @@ pub struct GuiState {
     pub hf_popular_loaded: bool,
     // Admin UI health (true = GET /ui returned 200 on the last poll)
     pub admin_ui_healthy: bool,
-    // Log pane (updated by log-tail thread)
-    pub log_lines: Vec<String>,
+    // Unified embedded console (setup output + LiteLLM log lines)
+    pub console: ConsolePane,
     // Per-model request stats (updated by log-tail thread from SQLite)
     pub model_stats: HashMap<String, stats::ModelStats>,
     // Ollama error banner (set when a known error pattern is detected in the log)
     pub ollama_error_banner: Option<String>,
+    // Install health: set by the startup component check background thread
+    pub install_health: Option<setup::ComponentStatus>,
+    // True once the user has dismissed the repair banner this session
+    pub repair_dismissed: bool,
 }
 
 impl GuiState {
@@ -164,7 +166,6 @@ impl GuiState {
             litellm_stopping: false,
             setup_ready: setup::is_ready(),
             setup_in_progress: false,
-            setup_log: Vec::new(),
             ollama_online: false,
             models,
             proxy_host: cfg.server.host.clone(),
@@ -172,8 +173,6 @@ impl GuiState {
             gpu_info: None,
             ollama_loaded: Vec::new(),
             cpu_usage: 0.0,
-            prev_cpu_idle: 0,
-            prev_cpu_total: 0,
             pull_queue: VecDeque::new(),
             active_pull_name: None,
             active_cancel: None,
@@ -198,9 +197,11 @@ impl GuiState {
             hf_popular: Vec::new(),
             hf_popular_loaded: false,
             admin_ui_healthy: false,
-            log_lines: Vec::new(),
+            console: ConsolePane::new(),
             model_stats: HashMap::new(),
             ollama_error_banner: None,
+            install_health: None,
+            repair_dismissed: false,
         }
     }
 }
@@ -215,6 +216,14 @@ enum McpTransport {
 // App struct
 // ---------------------------------------------------------------------------
 
+/// Which tab is active in the Settings window.
+#[derive(Debug, Clone, PartialEq)]
+enum SettingsTab {
+    Components,
+    Server,
+    Advanced,
+}
+
 pub struct LLMManagerApp {
     state: Arc<Mutex<GuiState>>,
     config: AppConfig,
@@ -222,6 +231,7 @@ pub struct LLMManagerApp {
     popular_fetch_started: bool,
     model_tags_fetch_started: bool,
     hf_popular_fetch_started: bool,
+    component_check_started: bool,
     db_url: String,
     /// Model pending CPU-only confirmation: (model_name, tag)
     cpu_warning_modal: Option<(String, String)>,
@@ -232,11 +242,15 @@ pub struct LLMManagerApp {
     mcp_new_command: String,
     mcp_new_args: String,
     mcp_add_error: Option<String>,
-    // Settings — API key display
+    // Settings window
+    show_settings: bool,
+    settings_tab: SettingsTab,
+    // API key display (shared between proxy controls and Settings window)
     key_revealed: bool,
-    // Log pane UI state
+    // Console panel UI state
     log_level_filter: LogLevel,
     log_model_filter: String,
+    console_input: String,
     log_tail_started: bool,
 }
 
@@ -258,6 +272,7 @@ impl LLMManagerApp {
             popular_fetch_started: false,
             model_tags_fetch_started: false,
             hf_popular_fetch_started: false,
+            component_check_started: false,
             db_url,
             cpu_warning_modal: None,
             mcp_new_name: String::new(),
@@ -266,9 +281,12 @@ impl LLMManagerApp {
             mcp_new_command: String::new(),
             mcp_new_args: String::new(),
             mcp_add_error: None,
+            show_settings: false,
+            settings_tab: SettingsTab::Components,
             key_revealed: false,
             log_level_filter: LogLevel::All,
             log_model_filter: String::new(),
+            console_input: String::new(),
             log_tail_started: false,
         }
     }
@@ -296,10 +314,30 @@ impl eframe::App for LLMManagerApp {
             self.log_tail_started = true;
             start_log_tail(Arc::clone(&self.state), ctx.clone());
         }
+        if !self.component_check_started {
+            self.component_check_started = true;
+            start_component_check(Arc::clone(&self.state), ctx.clone());
+        }
 
         ctx.request_repaint_after(Duration::from_secs(3));
 
-        // ── Top panel ────────────────────────────────────────────────────────
+        // ── Menu bar (outermost top panel) ───────────────────────────────────
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("⚙  Settings…").clicked() {
+                        self.show_settings = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Quit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+        });
+
+        // ── Header (title + status + resource bars) ──────────────────────────
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -357,46 +395,14 @@ impl eframe::App for LLMManagerApp {
             ui.add_space(4.0);
         });
 
-        // ── Bottom panel ────────────────────────────────────────────────────
-        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Config:").weak().small());
-                ui.label(
-                    RichText::new(config_path().display().to_string())
-                        .monospace()
-                        .small()
-                        .weak(),
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let s = self.state.lock().unwrap();
-                    let total_bytes: u64 = s.models.iter().map(|m| m.size_bytes).sum();
-                    let queue_depth = s.pull_queue.len();
-                    drop(s);
-
-                    if queue_depth > 0 {
-                        ui.label(
-                            RichText::new(format!("{queue_depth} queued"))
-                                .small()
-                                .color(Color32::LIGHT_BLUE),
-                        );
-                        ui.label(RichText::new(" · ").small().weak());
-                    }
-                    if total_bytes > 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "Models: {:.1} GB",
-                                total_bytes as f64 / 1_073_741_824.0
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                    }
-                });
+        // ── Console bottom panel (always-visible, user-resizable) ────────────
+        egui::TopBottomPanel::bottom("console_panel")
+            .resizable(true)
+            .min_height(120.0)
+            .max_height(500.0)
+            .show(ctx, |ui| {
+                self.draw_console_panel(ui, ctx);
             });
-            ui.add_space(4.0);
-        });
 
         // ── Central panel ────────────────────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -405,6 +411,7 @@ impl eframe::App for LLMManagerApp {
                 .show(ui, |ui| {
                     ui.add_space(4.0);
                     self.draw_ollama_error_banner(ui);
+                    self.draw_repair_banner(ui, ctx);
                     self.draw_proxy_controls(ui, ctx);
                     ui.add_space(8.0);
                     self.draw_setup_section(ui, ctx);
@@ -413,13 +420,14 @@ impl eframe::App for LLMManagerApp {
                     ui.add_space(8.0);
                     self.draw_mcp_section(ui);
                     ui.add_space(8.0);
-                    self.draw_settings_section(ui, ctx);
-                    ui.add_space(8.0);
-                    self.draw_log_pane(ui);
-                    ui.add_space(8.0);
                     ui.allocate_space(ui.available_size());
                 });
         });
+
+        // ── Settings window (floating, non-modal) ────────────────────────────
+        if self.show_settings {
+            self.draw_settings_window(ctx);
+        }
 
         // Process deferred actions (require &mut self, outside draw closures)
         let pending_add = self.state.lock().unwrap().pending_add.take();
@@ -896,54 +904,43 @@ impl LLMManagerApp {
     }
 
     fn draw_setup_section(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (ready, in_progress, log) = {
+        let (ready, in_progress) = {
             let s = self.state.lock().unwrap();
-            (s.setup_ready, s.setup_in_progress, s.setup_log.clone())
+            (s.setup_ready, s.setup_in_progress)
         };
 
-        if ready && !in_progress && log.is_empty() {
+        // Hide this section once setup is complete and no run is in progress.
+        if ready && !in_progress {
             return;
         }
 
         ui.group(|ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Environment Setup").strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Environment Setup").strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Output is shown in the console below")
+                            .weak()
+                            .small(),
+                    );
+                });
+            });
             ui.add_space(4.0);
 
-            if !ready {
-                ui.horizontal(|ui| {
-                    ui.colored_label(Color32::YELLOW, "Python environment not set up.");
-                    if !in_progress {
-                        if ui.button("Run Setup").clicked() {
-                            self.do_setup(ctx.clone());
-                        }
-                    } else {
-                        ui.add(egui::Spinner::new());
-                        ui.label("Installing…");
-                    }
-                });
-            } else if in_progress {
+            if in_progress {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
-                    ui.colored_label(Color32::GREEN, "Reinstalling…");
+                    ui.label("Setup in progress — see the console for details…");
                 });
-            }
-
-            if !log.is_empty() {
-                ui.add_space(4.0);
-                let text = log.join("\n");
-                egui::ScrollArea::vertical()
-                    .id_salt("setup_log_scroll")
-                    .max_height(140.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut text.as_str())
-                                .font(egui::TextStyle::Monospace)
-                                .interactive(false)
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
+            } else {
+                // Not ready, not in progress
+                ui.horizontal(|ui| {
+                    ui.colored_label(Color32::YELLOW, "⚠  Python environment not set up.");
+                    if ui.button("Run Setup").clicked() {
+                        self.do_setup(ctx.clone());
+                    }
+                });
             }
         });
     }
@@ -1655,7 +1652,7 @@ impl LLMManagerApp {
             let mut s = state.lock().unwrap();
             s.litellm_starting = false;
             if let Err(e) = result {
-                s.setup_log.push(format!("Start error: {e}"));
+                s.console.push_line(format!("✗ Start error: {e}"));
             }
             drop(s);
             ctx.request_repaint();
@@ -1691,27 +1688,58 @@ impl LLMManagerApp {
         {
             let mut s = state.lock().unwrap();
             s.setup_in_progress = true;
-            s.setup_log.clear();
-            s.setup_log.push("Starting setup…".to_string());
+            s.console.push_line("── Starting setup ──".to_string());
         }
         ctx.request_repaint();
         thread::spawn(move || {
+            let stdin_slot = state.lock().unwrap().console.stdin_slot();
             let state_log = Arc::clone(&state);
             let ctx_log = ctx.clone();
-            let result = setup::run_setup_logged(false, move |msg: &str| {
-                state_log.lock().unwrap().setup_log.push(msg.to_string());
+            let result = setup::run_setup_logged(false, &stdin_slot, move |msg: String| {
+                state_log.lock().unwrap().console.push_line(msg);
                 ctx_log.request_repaint();
             });
             let mut s = state.lock().unwrap();
             s.setup_in_progress = false;
             s.setup_ready = setup::is_ready();
             if let Err(e) = result {
-                s.setup_log.push(format!("Setup failed: {e}"));
+                s.console.push_line(format!("✗ Setup failed: {e}"));
             } else {
-                s.setup_log
-                    .push("Setup complete — you can now start LiteLLM.".to_string());
+                s.console.push_line("✓ Setup complete — you can now start LiteLLM.".to_string());
+            }
+            // Re-run component check so the repair banner updates
+            drop(s);
+            start_component_check(Arc::clone(&state), ctx.clone());
+            ctx.request_repaint();
+        });
+    }
+
+    fn do_repair(&self, ctx: egui::Context) {
+        let state = Arc::clone(&self.state);
+        {
+            let mut s = state.lock().unwrap();
+            s.setup_in_progress = true;
+            s.console.push_line("── Repairing missing components ──".to_string());
+        }
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let stdin_slot = state.lock().unwrap().console.stdin_slot();
+            let state_log = Arc::clone(&state);
+            let ctx_log = ctx.clone();
+            let result = setup::repair_missing(&stdin_slot, move |msg: String| {
+                state_log.lock().unwrap().console.push_line(msg);
+                ctx_log.request_repaint();
+            });
+            let mut s = state.lock().unwrap();
+            s.setup_in_progress = false;
+            s.setup_ready = setup::is_ready();
+            if let Err(e) = result {
+                s.console.push_line(format!("✗ Repair failed: {e}"));
+            } else {
+                s.console.push_line("✓ Repair complete.".to_string());
             }
             drop(s);
+            start_component_check(Arc::clone(&state), ctx.clone());
             ctx.request_repaint();
         });
     }
@@ -2116,57 +2144,216 @@ impl LLMManagerApp {
         s.models.retain(|m| m.name != name);
     }
 
-    // ── Settings ─────────────────────────────────────────────────────────────
+    // ── Settings window ───────────────────────────────────────────────────────
 
-    fn draw_settings_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::CollapsingHeader::new(RichText::new("Settings").size(16.0).strong())
-            .default_open(false)
-            .show(ui, |ui| {
+    fn draw_settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        egui::Window::new("⚙  Settings")
+            .open(&mut open)
+            .resizable(true)
+            .min_width(480.0)
+            .min_height(300.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Components, "Components");
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Server, "Server");
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Advanced, "Advanced");
+                });
+                ui.separator();
                 ui.add_space(4.0);
 
-                ui.label(RichText::new("API Key").strong().small());
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(
-                        "This key is the LiteLLM master_key. Set it as the Bearer token \
-                         in API requests and as the password for the /ui admin panel.",
-                    )
-                    .small()
-                    .weak(),
-                );
-                ui.add_space(6.0);
-
-                let key = self.config.server.api_key.clone();
-                let display = if self.key_revealed {
-                    key.clone()
-                } else {
-                    format!("{}…", &key[..8.min(key.len())])
-                };
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&display).monospace());
-                    if ui.button(if self.key_revealed { "Hide" } else { "Reveal" }).clicked() {
-                        self.key_revealed = !self.key_revealed;
-                    }
-                    if ui.button("Copy").clicked() {
-                        ui.ctx().copy_text(key.clone());
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                let running = self.state.lock().unwrap().litellm_pid_alive;
-                let btn = egui::Button::new("Regenerate Key");
-                if ui.add(btn).on_hover_text(
-                    if running {
-                        "Generates a new key, saves config, and restarts LiteLLM"
-                    } else {
-                        "Generates a new key and saves config"
-                    }
-                ).clicked() {
-                    self.do_regenerate_key(ctx.clone());
+                match self.settings_tab {
+                    SettingsTab::Components => self.draw_settings_components(ui, ctx),
+                    SettingsTab::Server => self.draw_settings_server(ui, ctx),
+                    SettingsTab::Advanced => self.draw_settings_advanced(ui),
                 }
             });
+        self.show_settings = open;
+    }
+
+    fn draw_settings_components(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let health = self.state.lock().unwrap().install_health.clone();
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Component Status").strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Check All").clicked() {
+                    // Re-run the component check
+                    start_component_check(Arc::clone(&self.state), ctx.clone());
+                    self.state.lock().unwrap().repair_dismissed = false;
+                }
+                if ui.button("Repair Missing").clicked() {
+                    self.do_repair(ctx.clone());
+                    self.state.lock().unwrap().repair_dismissed = true;
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        if let Some(health) = &health {
+            let rows: &[(&str, &setup::ComponentInfo, bool)] = &[
+                ("uv", &health.uv, true),
+                ("Python venv", &health.venv_python, true),
+                ("LiteLLM", &health.litellm, true),
+                ("Ollama", &health.ollama, false),
+            ];
+            egui::Grid::new("components_grid")
+                .num_columns(4)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    // Header row
+                    ui.label(RichText::new("Component").strong().small());
+                    ui.label(RichText::new("Status").strong().small());
+                    ui.label(RichText::new("Version").strong().small());
+                    ui.label(RichText::new("Action").strong().small());
+                    ui.end_row();
+
+                    for (name, info, required) in rows {
+                        ui.label(RichText::new(*name).small());
+                        if info.is_ok {
+                            ui.label(RichText::new("✓ OK").color(Color32::GREEN).small());
+                        } else if *required {
+                            ui.label(RichText::new("✗ Missing").color(Color32::LIGHT_RED).small());
+                        } else {
+                            ui.label(RichText::new("! Missing").color(Color32::YELLOW).small());
+                        }
+                        let ver = if info.version.is_empty() { "—" } else { &info.version };
+                        ui.label(RichText::new(ver).monospace().small().weak());
+                        if !info.is_ok && ui.small_button("Reinstall").clicked() {
+                            self.do_repair(ctx.clone());
+                        }
+                        ui.end_row();
+                    }
+                });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label("Checking components…");
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "Reinstall runs only missing components and streams output to the console.",
+            )
+            .weak()
+            .small(),
+        );
+    }
+
+    fn draw_settings_server(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // API Key
+        ui.label(RichText::new("API Key").strong().small());
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "This is the LiteLLM master_key.  Use it as the Bearer token in API \
+                 requests and as the password for the /ui admin panel.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(4.0);
+
+        let key = self.config.server.api_key.clone();
+        let display = if self.key_revealed {
+            key.clone()
+        } else {
+            format!("{}…", &key[..8.min(key.len())])
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&display).monospace());
+            if ui
+                .button(if self.key_revealed { "Hide" } else { "Reveal" })
+                .clicked()
+            {
+                self.key_revealed = !self.key_revealed;
+            }
+            if ui.button("Copy").clicked() {
+                ui.ctx().copy_text(key.clone());
+            }
+        });
+        ui.add_space(4.0);
+        let running = self.state.lock().unwrap().litellm_pid_alive;
+        if ui
+            .button("Regenerate Key")
+            .on_hover_text(if running {
+                "Generates a new key, saves config, and restarts LiteLLM"
+            } else {
+                "Generates a new key and saves config"
+            })
+            .clicked()
+        {
+            self.do_regenerate_key(ctx.clone());
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Database URL
+        ui.label(RichText::new("Database URL").strong().small());
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.db_url)
+                    .hint_text(
+                        "postgresql://user:pass@localhost/litellm  or  sqlite:///path/litellm.db",
+                    )
+                    .desired_width(360.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if resp.lost_focus() && !self.db_url.is_empty() {
+                self.save_db_url();
+            }
+            if ui
+                .add_enabled(!self.db_url.is_empty(), egui::Button::new("Save"))
+                .clicked()
+            {
+                self.save_db_url();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Quick:").small().weak());
+            let sqlite_url = format!("sqlite:///{}", data_dir().join("litellm.db").display());
+            if ui
+                .small_button("Use local SQLite")
+                .on_hover_text(format!(
+                    "Fills in {sqlite_url}\nEnables usage stats; virtual keys require PostgreSQL"
+                ))
+                .clicked()
+            {
+                self.db_url = sqlite_url;
+                self.save_db_url();
+            }
+        });
+    }
+
+    fn draw_settings_advanced(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Advanced").strong().small());
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Additional options will appear here in a future release.")
+                .weak()
+                .small(),
+        );
+
+        ui.add_space(12.0);
+        let log_path = data_dir().join("llm-manager.log");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("App log:").small().weak());
+            ui.label(RichText::new(log_path.display().to_string()).monospace().small().weak());
+            if ui.small_button("Open folder").clicked() {
+                let _ = open::that(data_dir());
+            }
+        });
+        ui.add_space(4.0);
+        let config_p = config_path();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Config:").small().weak());
+            ui.label(RichText::new(config_p.display().to_string()).monospace().small().weak());
+        });
     }
 
     // ── Observability ─────────────────────────────────────────────────────────
@@ -2195,93 +2382,179 @@ impl LLMManagerApp {
         }
     }
 
-    fn draw_log_pane(&mut self, ui: &mut egui::Ui) {
-        let line_count = self.state.lock().unwrap().log_lines.len();
-        let header = if line_count > 0 {
-            format!("LiteLLM Log  ({line_count} lines)")
-        } else {
-            "LiteLLM Log".to_string()
+    /// The always-visible resizable console panel at the bottom of the window.
+    /// Displays unified output from setup, repair, and the LiteLLM log tail.
+    /// The input bar at the bottom forwards user text to the active subprocess stdin.
+    fn draw_console_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Header row: title, line count, filter controls, clear button
+        ui.horizontal(|ui| {
+            let line_count = self.state.lock().unwrap().console.line_count();
+            ui.label(RichText::new("Console").strong().small());
+            if line_count > 0 {
+                ui.label(RichText::new(format!("({line_count})")).weak().small());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Clear").clicked() {
+                    self.state.lock().unwrap().console.clear();
+                }
+                if !self.log_model_filter.is_empty() && ui.small_button("×").clicked() {
+                    self.log_model_filter.clear();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.log_model_filter)
+                        .hint_text("filter…")
+                        .desired_width(110.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                ui.label(RichText::new("Filter:").small());
+                ui.separator();
+                ui.selectable_value(&mut self.log_level_filter, LogLevel::Error, "ERR");
+                ui.selectable_value(&mut self.log_level_filter, LogLevel::Warning, "WRN");
+                ui.selectable_value(&mut self.log_level_filter, LogLevel::Info, "INFO");
+                ui.selectable_value(&mut self.log_level_filter, LogLevel::All, "All");
+                ui.label(RichText::new("Level:").small());
+            });
+        });
+
+        ui.separator();
+
+        // Reserve space for the input bar at the bottom
+        let input_bar_height = 26.0;
+        let scroll_height = (ui.available_height() - input_bar_height - 4.0).max(40.0);
+
+        // Collect + filter lines while holding the lock as briefly as possible
+        let level_filter = self.log_level_filter.clone();
+        let model_filter = self.log_model_filter.to_lowercase();
+
+        let lines: Vec<(String, Color32)> = {
+            let s = self.state.lock().unwrap();
+            s.console
+                .lines()
+                .filter(|line| {
+                    let level = stats::classify_level(line);
+                    let level_ok = match level_filter {
+                        LogLevel::All => true,
+                        LogLevel::Info => level == "INFO",
+                        LogLevel::Warning => level == "WARNING",
+                        LogLevel::Error => level == "ERROR",
+                    };
+                    let model_ok = model_filter.is_empty()
+                        || line.to_lowercase().contains(&model_filter);
+                    level_ok && model_ok
+                })
+                .map(|line| {
+                    let color = match stats::classify_level(line) {
+                        "ERROR" => Color32::from_rgb(220, 80, 80),
+                        "WARNING" => Color32::from_rgb(210, 160, 50),
+                        _ => Color32::from_rgb(160, 160, 165),
+                    };
+                    (line.clone(), color)
+                })
+                .collect()
         };
-        egui::CollapsingHeader::new(RichText::new(header).size(16.0).strong())
-            .default_open(false)
+
+        egui::ScrollArea::vertical()
+            .id_salt("console_scroll")
+            .max_height(scroll_height)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.add_space(4.0);
-
-                // Filter controls
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Level:").small());
-                    ui.selectable_value(&mut self.log_level_filter, LogLevel::All, "All");
-                    ui.selectable_value(&mut self.log_level_filter, LogLevel::Info, "INFO");
-                    ui.selectable_value(&mut self.log_level_filter, LogLevel::Warning, "WARN");
-                    ui.selectable_value(&mut self.log_level_filter, LogLevel::Error, "ERROR");
-
-                    ui.separator();
-                    ui.label(RichText::new("Filter:").small());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.log_model_filter)
-                            .hint_text("model name or keyword")
-                            .desired_width(160.0)
-                            .font(egui::TextStyle::Monospace),
+                if lines.is_empty() {
+                    ui.label(
+                        RichText::new("No output yet.")
+                            .weak()
+                            .small()
+                            .italics(),
                     );
-                    if !self.log_model_filter.is_empty() && ui.small_button("×").clicked() {
-                        self.log_model_filter.clear();
-                    }
-                });
-
-                ui.add_space(4.0);
-
-                // Log content
-                let lines: Vec<String> = {
-                    let s = self.state.lock().unwrap();
-                    s.log_lines.clone()
-                };
-
-                let level_filter = &self.log_level_filter;
-                let model_filter = self.log_model_filter.to_lowercase();
-
-                let filtered: Vec<&String> = lines
-                    .iter()
-                    .filter(|line| {
-                        let level = stats::classify_level(line);
-                        let level_ok = match level_filter {
-                            LogLevel::All => true,
-                            LogLevel::Info => level == "INFO",
-                            LogLevel::Warning => level == "WARNING",
-                            LogLevel::Error => level == "ERROR",
-                        };
-                        let model_ok = model_filter.is_empty()
-                            || line.to_lowercase().contains(&model_filter);
-                        level_ok && model_ok
-                    })
-                    .collect();
-
-                let total = filtered.len();
-                if total == 0 {
-                    ui.label(RichText::new("No log entries match the current filters.").weak().small());
                 } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("log_scroll")
-                        .max_height(240.0)
-                        .auto_shrink([false, true])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &filtered {
-                                let level = stats::classify_level(line);
-                                let color = match level {
-                                    "ERROR" => Color32::from_rgb(220, 80, 80),
-                                    "WARNING" => Color32::from_rgb(210, 160, 50),
-                                    _ => Color32::from_rgb(160, 160, 165),
-                                };
-                                ui.label(
-                                    RichText::new(*line)
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(color),
-                                );
-                            }
-                        });
+                    for (line, color) in &lines {
+                        ui.label(
+                            RichText::new(line.as_str())
+                                .monospace()
+                                .size(10.5)
+                                .color(*color),
+                        );
+                    }
                 }
             });
+
+        // stdin input bar
+        ui.add_space(2.0);
+        let stdin_active = self.state.lock().unwrap().console.stdin_active();
+        ui.horizontal(|ui| {
+            let hint = if stdin_active {
+                "Type response and press Enter…"
+            } else {
+                "No active subprocess"
+            };
+            let resp = ui.add_enabled(
+                stdin_active,
+                egui::TextEdit::singleline(&mut self.console_input)
+                    .hint_text(hint)
+                    .desired_width(ui.available_width() - 56.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            // Send on Enter (single-line TextEdit loses focus on Enter)
+            if stdin_active
+                && resp.lost_focus()
+                && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+            {
+                let line = std::mem::take(&mut self.console_input);
+                self.state.lock().unwrap().console.send_input(line);
+                resp.request_focus();
+            }
+            if ui
+                .add_enabled(stdin_active, egui::Button::new("Send"))
+                .clicked()
+            {
+                let line = std::mem::take(&mut self.console_input);
+                self.state.lock().unwrap().console.send_input(line);
+            }
+        });
+    }
+
+    /// Amber banner shown when the startup component check finds something missing.
+    /// Disappears once all components pass or the user dismisses it.
+    fn draw_repair_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (health, dismissed) = {
+            let s = self.state.lock().unwrap();
+            (s.install_health.clone(), s.repair_dismissed)
+        };
+        let Some(health) = health else { return };
+        if dismissed { return; }
+        let missing = health.missing();
+        if missing.is_empty() { return; }
+
+        let msg = format!("Missing: {}", missing.join(", "));
+        egui::Frame::new()
+            .fill(Color32::from_rgb(90, 60, 10))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .corner_radius(egui::CornerRadius::same(4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("⚠").color(Color32::from_rgb(255, 180, 30)));
+                    ui.label(
+                        RichText::new(format!("Incomplete installation — {msg}"))
+                            .color(Color32::from_rgb(255, 210, 100))
+                            .small(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Dismiss until next launch").clicked() {
+                            self.state.lock().unwrap().repair_dismissed = true;
+                        }
+                        if ui.button("Repair Now").clicked() {
+                            self.do_repair(ctx.clone());
+                            self.state.lock().unwrap().repair_dismissed = true;
+                        }
+                        if ui.small_button("⚙  Settings").clicked() {
+                            self.show_settings = true;
+                            self.settings_tab = SettingsTab::Components;
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.0);
     }
 
     fn do_regenerate_key(&mut self, ctx: egui::Context) {
@@ -2814,30 +3087,7 @@ fn start_hf_popular_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// CPU usage polling (Linux: /proc/stat delta; other platforms: 0)
-// ---------------------------------------------------------------------------
-
-fn read_cpu_stat() -> (u64, u64) {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(text) = std::fs::read_to_string("/proc/stat") {
-            if let Some(line) = text.lines().next() {
-                let nums: Vec<u64> = line
-                    .split_whitespace()
-                    .skip(1)
-                    .filter_map(|s| s.parse().ok())
-                    .collect();
-                if nums.len() >= 4 {
-                    let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
-                    let total: u64 = nums.iter().sum();
-                    return (idle, total);
-                }
-            }
-        }
-    }
-    (0, 0)
-}
+// (CPU polling is now handled via sysinfo inside start_status_polling)
 
 // ---------------------------------------------------------------------------
 // Download queue
@@ -2908,10 +3158,45 @@ fn start_pull_thread(state: Arc<Mutex<GuiState>>, ctx: egui::Context, req: PullR
 }
 
 // ---------------------------------------------------------------------------
-// Log tail + stats
+// Background component health check
 // ---------------------------------------------------------------------------
 
-const LOG_MAX_LINES: usize = 200;
+fn start_component_check(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
+    thread::spawn(move || {
+        {
+            let mut s = state.lock().unwrap();
+            s.console.push_line("── Checking components ──".to_string());
+            s.install_health = None; // clear while re-checking
+        }
+        ctx.request_repaint();
+
+        let health = setup::component_status();
+
+        let mut s = state.lock().unwrap();
+        let rows: &[(&str, &setup::ComponentInfo)] = &[
+            ("uv", &health.uv),
+            ("Python venv", &health.venv_python),
+            ("LiteLLM", &health.litellm),
+            ("Ollama", &health.ollama),
+        ];
+        for (name, info) in rows {
+            let mark = if info.is_ok { "✓" } else { "✗" };
+            let ver = if info.version.is_empty() {
+                "not found".to_string()
+            } else {
+                info.version.clone()
+            };
+            s.console.push_line(format!("  {mark} {name}: {ver}"));
+        }
+        s.install_health = Some(health);
+        drop(s);
+        ctx.request_repaint();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// LiteLLM log tail + stats
+// ---------------------------------------------------------------------------
 
 fn start_log_tail(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
     thread::spawn(move || {
@@ -2937,7 +3222,7 @@ fn start_log_tail(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
             last_offset = file.stream_position().unwrap_or(0);
             let mut s = state.lock().unwrap();
             for line in initial {
-                push_log_line(&mut s, line);
+                s.console.push_line(line);
             }
         }
 
@@ -2975,7 +3260,7 @@ fn start_log_tail(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
                 if let Some(msg) = stats::detect_ollama_error(line) {
                     s.ollama_error_banner = Some(msg);
                 }
-                push_log_line(&mut s, line.clone());
+                s.console.push_line(line.clone());
             }
 
             // Parse request records and write to SQLite.
@@ -2998,27 +3283,24 @@ fn start_log_tail(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
     });
 }
 
-/// Append a line to the log buffer, capping at `LOG_MAX_LINES`.
-fn push_log_line(s: &mut GuiState, line: String) {
-    s.log_lines.push(line);
-    if s.log_lines.len() > LOG_MAX_LINES {
-        let excess = s.log_lines.len() - LOG_MAX_LINES;
-        s.log_lines.drain(..excess);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Background status polling
 // ---------------------------------------------------------------------------
 
 fn start_status_polling(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
-    thread::spawn(move || loop {
-        poll_once(&state, &ctx);
-        thread::sleep(Duration::from_secs(4));
+    thread::spawn(move || {
+        use sysinfo::{CpuRefreshKind, RefreshKind, System};
+        let mut sys = System::new_with_specifics(
+            RefreshKind::new().with_cpu(CpuRefreshKind::everything()),
+        );
+        loop {
+            poll_once(&state, &ctx, &mut sys);
+            thread::sleep(Duration::from_secs(4));
+        }
     });
 }
 
-fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context) {
+fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context, sys: &mut sysinfo::System) {
     let (proxy_url, ollama_base) = {
         let s = state.lock().unwrap();
         (
@@ -3055,8 +3337,11 @@ fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context) {
 
     let gpu_info = gpu::detect();
 
-    // CPU delta
-    let (cpu_idle, cpu_total) = read_cpu_stat();
+    // CPU usage via sysinfo (cross-platform: Linux, macOS, Windows).
+    // refresh_cpu_usage() computes the delta since the last call; the first
+    // call returns ~0 which is fine — subsequent polls (every 4 s) are accurate.
+    sys.refresh_cpu_usage();
+    let cpu_frac = sys.global_cpu_usage() / 100.0;
 
     let mut s = state.lock().unwrap();
     s.litellm_pid_alive = pid_alive;
@@ -3067,15 +3352,7 @@ fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context) {
     if gpu_info.is_some() {
         s.gpu_info = gpu_info;
     }
-
-    // CPU usage from delta
-    let d_idle = cpu_idle.saturating_sub(s.prev_cpu_idle);
-    let d_total = cpu_total.saturating_sub(s.prev_cpu_total);
-    if d_total > 0 {
-        s.cpu_usage = 1.0 - d_idle as f32 / d_total as f32;
-    }
-    s.prev_cpu_idle = cpu_idle;
-    s.prev_cpu_total = cpu_total;
+    s.cpu_usage = cpu_frac;
 
     // Models that have a digest but haven't had an update check started yet.
     let mut update_check_needed: Vec<(String, String, String)> = Vec::new();

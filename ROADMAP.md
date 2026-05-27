@@ -196,36 +196,74 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 7 — Setup Resilience & Subprocess Interaction (v0.8.0)
+## Milestone 7 — Application Shell & Embedded Console (v0.8.0)
 
-**Goal:** The setup flow never freezes. Every subprocess spawned during installation has its output visible in the GUI. When a subprocess needs user input, a modal captures the response and pipes it back — no console window, no silent hang. Broken or partial installs can be detected and repaired without starting over.
+**Goal:** Transform the app's outer shell into one that is fit for a tool that controls, downloads, and installs software. Every subprocess — whether it is installing uv, pulling an Ollama model, or running LiteLLM — streams its output to a persistent, interactive embedded console. No subprocess opens an external terminal window on any platform. A menu bar provides access to a Settings window where components can be checked, repaired, and reinstalled. The setup section shrinks: first-run status is communicated through the console, not through a grid of indicator lights.
 
-**Background:** During cross-platform testing (Windows and Linux) the setup froze silently. On Windows, `winget` prompted for the Microsoft Store source agreement (`[Y] Yes  [N] No:`); on Linux a similar interactive prompt appeared. Because all child processes were spawned with `Stdio::null()`, the prompt was invisible and stdin was a blocking read with no responder — the process hung indefinitely. The fix is not to suppress prompts with `--yes` flags; it is to bring all subprocess interaction into the GUI.
+**Design philosophy:**
 
-**Done when:** A user can run setup from the GUI on any supported platform, see every line of output in the log pane as it happens, and respond to any installer prompt via a modal dialog. If the setup is interrupted or fails partway through, the GUI shows exactly which components are missing and offers a targeted repair.
+llm-manager manages the installation of other tools and the downloading of large, user-selected files. Users must have complete visibility into and control over what those tools are doing. Hiding subprocess output behind a silent spinner and routing prompts through pop-up dialogs removes control from the user in a way that is contrary to the product's purpose — it is the difference between a management tool and an opaque redistribution layer. The correct model is an embedded console: the user reads output as it arrives and types responses when a subprocess asks for them, exactly as they would in a terminal, but without leaving the app. Modal dialogs for stdin interaction are explicitly rejected; inline input is the answer.
 
-| Task | Notes | Status |
-| --- | --- | --- |
-| Suppress Windows console window | `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` in `main.rs`; the log pane is the output destination — no console window even in debug | todo |
-| Log pane as persistent bottom panel | Remove `CollapsingHeader`; replace with `TopBottomPanel::bottom` that is always visible and user-resizable (min height ~120 px); setup output and LiteLLM log both appear here | todo |
-| Subprocess stdout/stderr → log pane | All child processes in `run_setup_logged` use `Stdio::piped()`; reader threads stream stdout and stderr line-by-line into `push_log_line` via the existing log path | todo |
-| stdin from null by default | Child processes receive `Stdio::null()` on stdin so they get EOF instead of blocking on a terminal read; removes the freeze for non-interactive programs | todo |
-| Prompt detection → modal | Lines ending with `?` or matching `[Y/N]`, `[Y] Yes  [N] No`, `(y/n)`, or similar patterns pause the reader and open a modal; user response is written back to the child's stdin; reading resumes | todo |
-| Install state detection | `setup::install_state() -> InstallState` enum: `Complete`, `MissingUv`, `MissingVenv`, `MissingLitellm`, `MissingOllama`; each component checked independently | todo |
-| Setup section shows component status | LED per component (uv, Python venv, LiteLLM, Ollama); "Repair" button reruns only missing steps; "Reinstall" button forces all steps | todo |
-| Tests: prompt pattern detection | Unit tests for the prompt-line detector: true positives (known patterns), false positives must be zero on normal log output | todo |
-| Tests: install state detection | Each `InstallState` variant produced correctly given known filesystem fixtures | todo |
+**Architecture decisions:**
+
+- **`ConsolePane`** (`src/console.rs`): A self-contained widget that owns a fixed-capacity ring buffer of `String` lines (cap 500), a scroll anchor, and an `Option<mpsc::SyncSender<String>>` for the active subprocess's stdin. The log pane and setup output are unified into one instance of this widget. `push_line()` appends; overflow evicts from the front. The widget renders itself via `ScrollArea` in `TopBottomPanel::bottom`.
+
+- **Subprocess I/O**: Every child process spawned anywhere in the codebase uses `Stdio::piped()` for stdout, stderr, and stdin. Separate reader threads — one per stream — forward lines into the `ConsolePane` ring buffer via an `mpsc` channel. The stdin write handle is stored in `GuiState.active_stdin: Option<mpsc::SyncSender<String>>` for the lifetime of the process. All existing `Stdio::null()` and `Stdio::inherit()` calls are audited and replaced.
+
+- **Stdin input bar**: A narrow `egui::TextEdit::singleline` is drawn flush against the bottom edge of the console panel. It is enabled only when `active_stdin.is_some()` and visually grayed out otherwise. Pressing Enter sends the typed string plus a newline to `active_stdin` and clears the field. There is no modal. The prompt response flows inline, in context, exactly where the user is already reading.
+
+- **Platform console suppression**: `#![cfg_attr(windows, windows_subsystem = "windows")]` prevents the Windows console host. On Linux and macOS, GUI binaries do not open a terminal by default; the remaining concern is subprocess inheritance — `Stdio::piped()` on all children guarantees no subprocess inherits the parent's file descriptors on any platform.
+
+- **Menu bar**: A `TopBottomPanel::top("menu_bar")` contains an `egui::menu::bar` with a `File` menu. The main content area is the space between the top and bottom panels.
+
+- **Settings window**: A floating `egui::Window::new("Settings")` rendered each frame when `state.show_settings` is true. It is non-modal — the main window remains interactive while it is open. Three tabs: `Components`, `Server`, `Advanced`.
+
+- **Component status**: `setup::component_status() -> ComponentStatus` performs independent checks for uv (binary in path), Python venv (venv Python exists and is executable), LiteLLM (importable in the venv), and Ollama (reachable at its configured base URL). The result is shown as a table in the Settings → Components tab. During a setup run, each check produces a human-readable line into the console ("Checking uv… found 0.6.3 ✓") rather than flipping an LED.
+
+**Done when:** Every subprocess produces live output in the embedded console; the user can respond to a prompt by typing in the input bar without any modal; no external terminal opens on any platform; the setup section contains no LED grid; the Settings window is accessible from File → Settings and covers component management, server configuration, and an Advanced stub.
+
+| Task | Area | Notes | Status |
+| --- | --- | --- | --- |
+| `ConsolePane` module | `src/console.rs` | Ring buffer (cap 500), `push_line()`, scroll anchor, `active_stdin: Option<mpsc::SyncSender<String>>`; `clear()`; unit-testable in isolation | todo |
+| Unify log pane and setup output | `src/gui.rs` | Remove `CollapsingHeader` wrapper; retire separate setup and log `Vec<String>` buffers; both feed one `ConsolePane` drawn in `TopBottomPanel::bottom`; min height 120 px; drag-to-resize | todo |
+| Subprocess stdout/stderr → console | `src/setup.rs`, all callers | All `Command` builders: `stdout(Stdio::piped())`, `stderr(Stdio::piped())`; reader threads call `console.push_line()`; audit and replace every `Stdio::null()` / `Stdio::inherit()` | todo |
+| Subprocess stdin pipe + input bar | `src/console.rs`, `src/gui.rs` | `stdin(Stdio::piped())` on every child; write handle stored in `GuiState.active_stdin`; cleared on process exit. Input bar: `TextEdit::singleline`, enabled iff `active_stdin.is_some()`, Enter sends line | todo |
+| No external console on any platform | `src/main.rs` | `#![cfg_attr(windows, windows_subsystem = "windows")]`; verify all children use `Stdio::piped()` — no subprocess inherits parent stdio on any platform | todo |
+| Remove setup LED grid | `src/gui.rs` | Delete per-component LED indicators; status during a run flows through the console; post-run shows a compact one-line summary ("All components ready" or "LiteLLM missing — open Settings to repair") | todo |
+| `component_status()` | `src/setup.rs` | Independent check for each component: uv path, venv Python path, LiteLLM import, Ollama reachability; returns `ComponentStatus` struct with version strings and `is_ok` per component | todo |
+| Menu bar | `src/gui.rs` | `TopBottomPanel::top("menu_bar")` + `egui::menu::bar`; File menu: `Settings…` (sets `show_settings = true`), separator, `Quit` | todo |
+| Settings window — shell | `src/gui.rs` | `egui::Window::new("Settings").open(&mut state.show_settings)`; tab bar (`Components` / `Server` / `Advanced`); non-modal, freely movable, remembers position | todo |
+| Settings window — Components tab | `src/gui.rs`, `src/setup.rs` | Table: component name, detected version or "not found", status mark, individual Reinstall button; "Check All" re-runs `component_status()`; Reinstall streams to the console pane | todo |
+| Settings window — Server tab | `src/gui.rs` | Move `DATABASE_URL` field and "Use local SQLite" button here from the proxy controls bar; add Listen Port field; API key display with reveal/copy/regenerate | todo |
+| Settings window — Advanced tab | `src/gui.rs` | Poll interval slider; log buffer size field; stub for future extension; acceptable to ship mostly empty in v0.8.0 | todo |
+| App-level file logging | `src/main.rs`, new `src/log_file.rs` | llm-manager writes its own diagnostic log (separate from the LiteLLM proxy log) to `{data_dir}/llm-manager.log`; use `tracing` + `tracing-appender` (rolling daily file); log level configurable via `RUST_LOG` env var; existing `eprintln!` / debug output migrated to `tracing` macros | todo |
+| Windows CPU % reading | `src/process.rs` or new `src/cpu.rs` | Current `read_cpu_stat()` is `#[cfg(target_os = "linux")]` only — returns zero on Windows and macOS. Replace with the `sysinfo` crate (`sysinfo::System::cpu_usage()`) which handles Linux, macOS, and Windows uniformly; remove the custom `/proc/stat` parser | todo |
+| Startup install check | `src/setup.rs`, `src/gui.rs` | On app init, run `component_status()` in a background thread and write results to the console ("Checking components… uv ✓, venv ✓, LiteLLM ✗"); result stored in `GuiState.install_health: Option<ComponentStatus>`; check completes within the first poll cycle | todo |
+| Repair banner | `src/gui.rs` | When `install_health` contains any failing component, a persistent amber banner is drawn below the menu bar listing the affected components and offering two buttons: `Repair Now` and `Dismiss`; banner reappears on next launch if dismissed without repairing; disappears automatically once all components pass | todo |
+| One-click repair | `src/setup.rs`, `src/gui.rs` | `Repair Now` runs only the failing steps (not a full reinstall); each step streams output to the console pane in real time; on completion `component_status()` is re-run automatically and the banner updates to reflect the new state | todo |
+| Tests: startup check integration | `src/setup.rs` | `component_status_detects_missing_litellm`: fixture with uv and venv present but no LiteLLM importable; assert `litellm.is_ok == false` and others true; `component_status_all_ok`: all paths valid; assert all `is_ok` true | todo |
+| Tests: `ConsolePane` | `src/console.rs` | Ring buffer cap eviction, `push_line` under capacity, `clear()`, stdin sender drop clears `active_stdin` | todo |
+| Tests: `component_status` | `src/setup.rs` | Fixture-based with injected paths; verify each component's `is_ok` and version string independently for present and absent cases | todo |
+| Tests: CPU reading | `src/cpu.rs` | `sysinfo`-backed reader returns a value in `[0.0, 100.0]` on the current platform; mock-free since `sysinfo` queries the live OS | todo |
 
 **Acceptance criteria:**
 
-- Setup runs to completion on Linux, macOS, and Windows without any console window appearing.
-- Every line of subprocess output is visible in the log pane as it is produced.
-- A `[Y/N]` prompt from any installer surfaces as a GUI modal within one repaint cycle.
-- A partial install (e.g., uv downloaded but LiteLLM missing) is detected and repaired without reinstalling uv or the venv.
+- Every subprocess spawned by llm-manager produces visible, live output in the embedded console on Linux, macOS, and Windows.
+- A user can respond to a waiting subprocess prompt by typing in the console's input bar and pressing Enter; no modal or pop-up appears.
+- No external terminal window or console host opens on any platform during normal GUI operation.
+- The setup section contains no per-component LED grid; setup status flows through console output and a post-run summary line.
+- `File → Settings` opens the Settings window; it contains the Components, Server, and Advanced tabs.
+- On every launch, `component_status()` runs in the background and its results appear in the console within the first poll cycle.
+- When any component is missing or broken, a repair banner appears automatically below the menu bar; it names the affected components and offers `Repair Now`.
+- `Repair Now` runs only the failing steps, streams output to the console, and re-checks after completion; the banner clears if all components pass.
+- A dismissed banner reappears on the next launch if the install is still incomplete, ensuring the user is never silently left in a broken state.
+- `component_status()` correctly identifies a partial install; the Components tab shows it; Reinstall resolves it and streams output to the console.
+- llm-manager writes a rolling diagnostic log to `{data_dir}/llm-manager.log`; the file exists and contains structured entries after the app has been running for one minute.
+- The CPU usage bar shows a non-zero reading on Windows, macOS, and Linux under normal load.
 - `cargo test` passes with zero failures on Linux, macOS, and Windows.
 - `cargo clippy -- -D warnings` produces zero warnings.
 - CI is green before the milestone version is tagged.
-- All new logic (prompt detection, install state) is covered by unit tests.
+- All new logic (`ConsolePane`, `component_status`, stdin routing, CPU reading) is covered by unit tests.
 
 ---
 
@@ -442,9 +480,15 @@ Cross-cutting issues tracked here; assigned to milestones above.
 
 | Issue | Milestone |
 | --- | --- |
-| Setup freezes on any interactive installer prompt (winget, pip, curl pipe) | M7 |
-| Subprocess output invisible during setup — user cannot diagnose a stalled install | M7 |
-| Windows console window appears even in GUI mode | M7 |
+| Subprocess output invisible during setup — user cannot diagnose a stalled or failed install | M7 |
+| Installer prompts (winget source agreement, pip confirmations, curl scripts) have no stdin responder — process hangs indefinitely | M7 |
+| External terminal / console host opens on all platforms — the app does not yet own its I/O | M7 |
+| No application menu bar — component management is buried in the main panel rather than a standard location | M7 |
+| Setup section uses per-component LEDs — status should be communicated as human-readable console output | M7 |
+| No Settings window — server configuration and component repair require editing config.toml or rerunning setup | M7 |
+| Broken or partial installs are not detected on launch — the app silently fails or shows cryptic errors rather than offering to repair | M7 |
+| CPU % indicator shows zero on Windows — `read_cpu_stat()` is Linux-only; Windows has no implementation | M7 |
+| No app-level log file — llm-manager has no persistent diagnostic log of its own; failures are silent or lost on restart | M7 |
 | HTML scraping breaks on JS-rendered ollama.com pages | M10 |
 | VRAM `params × 0.6 GB` heuristic is ±30% accurate | M10 (index) / ongoing |
 | LiteLLM admin UI requires PostgreSQL | M5 |
@@ -464,7 +508,7 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | 4 — Observability | v0.5.0 | Log viewer, stats, latency | ✅ |
 | 5 — LiteLLM Admin Integration | v0.6.0 | Admin UI, SQLite backend | ✅ |
 | 6 — Distribution Packages | v0.7.0 | .deb, .dmg, .msi, Flatpak | ✅ |
-| 7 — Setup Resilience & Subprocess Interaction | v0.8.0 | Log pane, stdio capture, prompt modals, repair | todo |
+| 7 — Application Shell & Embedded Console | v0.8.0 | Embedded console, stdin input bar, menu bar, Settings window, component management | todo |
 | 8 — Multi-Backend Support | v0.9.0 | llama.cpp, vLLM, LM Studio | todo |
 | 9 — MCP Server Management | v0.10.0 | Health checks, auto-discover | todo |
 | 10 — Model Routing and VRAM Policies | v0.11.0 | Routing rules, eviction, index | todo |

@@ -1,4 +1,12 @@
+// Suppress the Windows console host window when running in GUI mode.
+// The app provides its own embedded console; no external terminal should open.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod config;
+mod console;
 mod gpu;
 mod gui;
 mod health;
@@ -170,7 +178,32 @@ fn main() -> Result<()> {
 // Command implementations
 // ---------------------------------------------------------------------------
 
+fn init_file_logging() {
+    use tracing_subscriber::EnvFilter;
+    let data = config::data_dir();
+    if std::fs::create_dir_all(&data).is_err() {
+        return;
+    }
+    // Rolling daily log file: llm-manager.log (current day) + rotated on date change.
+    let file_appender = tracing_appender::rolling::daily(&data, "llm-manager.log");
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+    // Leak the guard so the log writer lives for the duration of the process.
+    std::mem::forget(guard);
+
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("llm_manager=info,warn"));
+
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(non_blocking)
+        .with_ansi(false)
+        .init();
+}
+
 fn cmd_gui() -> Result<()> {
+    init_file_logging();
+    tracing::info!("llm-manager {} starting", env!("CARGO_PKG_VERSION"));
+
     let cfg = load_or_default()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
