@@ -20,11 +20,13 @@ impl LLMManagerApp {
         state.lock().unwrap().litellm_starting = true;
         ctx.request_repaint();
         thread::spawn(move || {
+            tracing::info!("Starting LiteLLM proxy (GUI action)");
             let cfg = AppConfig::load(&config_path()).unwrap_or(cfg_fallback);
             let result = process::start(&cfg, false);
             let mut s = state.lock().unwrap();
             s.litellm_starting = false;
-            if let Err(e) = result {
+            if let Err(ref e) = result {
+                tracing::error!("LiteLLM start failed: {e}");
                 s.console.push_line(format!("✗ Start error: {e}"));
             }
             drop(s);
@@ -37,7 +39,10 @@ impl LLMManagerApp {
         state.lock().unwrap().litellm_stopping = true;
         ctx.request_repaint();
         thread::spawn(move || {
-            let _ = process::stop();
+            tracing::info!("Stopping LiteLLM proxy (GUI action)");
+            if let Err(e) = process::stop() {
+                tracing::error!("LiteLLM stop failed: {e}");
+            }
             state.lock().unwrap().litellm_stopping = false;
             ctx.request_repaint();
         });
@@ -49,8 +54,11 @@ impl LLMManagerApp {
         state.lock().unwrap().litellm_stopping = true;
         ctx.request_repaint();
         thread::spawn(move || {
+            tracing::info!("Restarting LiteLLM proxy (GUI action)");
             let cfg = AppConfig::load(&config_path()).unwrap_or(cfg_fallback);
-            let _ = process::restart(&cfg);
+            if let Err(e) = process::restart(&cfg) {
+                tracing::error!("LiteLLM restart failed: {e}");
+            }
             state.lock().unwrap().litellm_stopping = false;
             ctx.request_repaint();
         });
@@ -78,9 +86,11 @@ impl LLMManagerApp {
             let mut s = state.lock().unwrap();
             s.setup_in_progress = false;
             s.setup_ready = setup::is_ready();
-            if let Err(e) = result {
+            if let Err(ref e) = result {
+                tracing::error!("Setup failed: {e}");
                 s.console.push_line(format!("✗ Setup failed: {e}"));
             } else {
+                tracing::info!("Setup complete");
                 s.console
                     .push_line("✓ Setup complete — you can now start LiteLLM.".to_string());
             }
@@ -112,9 +122,11 @@ impl LLMManagerApp {
             let mut s = state.lock().unwrap();
             s.setup_in_progress = false;
             s.setup_ready = setup::is_ready();
-            if let Err(e) = result {
+            if let Err(ref e) = result {
+                tracing::error!("Repair failed: {e}");
                 s.console.push_line(format!("✗ Repair failed: {e}"));
             } else {
+                tracing::info!("Repair complete");
                 s.console.push_line("✓ Repair complete.".to_string());
             }
             drop(s);
@@ -149,6 +161,7 @@ impl LLMManagerApp {
         ctx.request_repaint();
 
         thread::spawn(move || {
+            tracing::info!("Deleting model '{}' ({})", model_name, ollama_tag);
             // Evict from GPU before deleting
             if is_loaded {
                 let _ = ollama::unload_model(&ollama_base, &ollama_tag);
@@ -159,8 +172,14 @@ impl LLMManagerApp {
             let mut s = state.lock().unwrap();
             if let Some(m) = s.models.iter_mut().find(|m| m.name == model_name) {
                 m.status = match result {
-                    Ok(()) => ModelStatus::NotFound,
-                    Err(e) => ModelStatus::PullError(format!("Delete failed: {e}")),
+                    Ok(()) => {
+                        tracing::info!("Deleted model '{}'", model_name);
+                        ModelStatus::NotFound
+                    }
+                    Err(ref e) => {
+                        tracing::error!("Delete '{}' failed: {e}", model_name);
+                        ModelStatus::PullError(format!("Delete failed: {e}"))
+                    }
                 };
             }
             drop(s);

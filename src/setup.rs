@@ -285,7 +285,7 @@ where
     // --- Ollama ---
     if !status.ollama.is_ok {
         log("Installing Ollama…".to_string());
-        match install_ollama_silent() {
+        match install_ollama_logged(stdin_slot, &log) {
             Ok(()) => log("✓ Ollama installed".to_string()),
             Err(e) => log(format!(
                 "! Ollama install failed: {e} — install manually from https://ollama.com"
@@ -430,7 +430,7 @@ where
         log("✓ Ollama already installed".to_string());
     } else {
         log("Installing Ollama…".to_string());
-        match install_ollama_silent() {
+        match install_ollama_logged(stdin_slot, &log) {
             Ok(()) => log("✓ Ollama installed".to_string()),
             Err(e) => log(format!(
                 "! Ollama install failed: {e} — install manually from https://ollama.com"
@@ -716,68 +716,53 @@ fn ollama_cmd() -> &'static str {
     if cfg!(windows) { "ollama.exe" } else { "ollama" }
 }
 
-fn install_ollama_silent() -> Result<()> {
+/// Install Ollama and forward all subprocess output to `log` / the GUI
+/// console.  Works on Windows (winget → direct download fallback) and Unix
+/// (install.sh via sh).
+fn install_ollama_logged<F>(
+    stdin_slot: &Arc<Mutex<Option<SyncSender<String>>>>,
+    log: &F,
+) -> Result<()>
+where
+    F: Fn(String) + Send + Clone + 'static,
+{
     if cfg!(windows) {
-        install_ollama_windows()
+        install_ollama_windows_logged(stdin_slot, log)
     } else {
-        install_ollama_unix()
+        install_ollama_unix_logged(stdin_slot, log)
     }
-}
-
-#[cfg(unix)]
-fn install_ollama_unix() -> Result<()> {
-    // Download install.sh and pipe to sh
-    let script = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()?
-        .get("https://ollama.com/install.sh")
-        .send()
-        .context("Downloading Ollama install script")?
-        .error_for_status()
-        .context("Ollama install script returned error")?
-        .text()
-        .context("Reading Ollama install script")?;
-
-    let mut child = Command::new("sh")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Spawning sh for Ollama install")?;
-
-    use std::io::Write;
-    if let Some(stdin) = child.stdin.take() {
-        let mut stdin = stdin;
-        stdin
-            .write_all(script.as_bytes())
-            .context("Writing install script to sh")?;
-    }
-
-    let status = child.wait().context("Waiting for Ollama install")?;
-    if !status.success() {
-        bail!("Ollama install script exited {:?}", status.code());
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn install_ollama_unix() -> Result<()> {
-    bail!("Unix Ollama install called on non-Unix platform");
 }
 
 #[cfg(windows)]
-fn install_ollama_windows() -> Result<()> {
-    // Try winget first (available on Windows 10/11 with App Installer)
-    let winget = Command::new("winget")
-        .args(["install", "--id", "Ollama.Ollama", "-e", "--silent"])
-        .status();
-
-    match winget {
+fn install_ollama_windows_logged<F>(
+    stdin_slot: &Arc<Mutex<Option<SyncSender<String>>>>,
+    log: &F,
+) -> Result<()>
+where
+    F: Fn(String) + Send + Clone + 'static,
+{
+    // ── winget (Windows 10/11 with App Installer) ──────────────────────────
+    // --accept-source-agreements: suppress the interactive Microsoft Store
+    // source licence dialog that `--silent` alone does NOT suppress.
+    // --accept-package-agreements: suppress any per-package EULA.
+    log("Trying winget…".to_string());
+    let mut cmd = Command::new("winget");
+    cmd.args([
+        "install", "--id", "Ollama.Ollama",
+        "-e", "--silent",
+        "--accept-source-agreements",
+        "--accept-package-agreements",
+    ]);
+    match spawn_logged_cmd(&mut cmd, stdin_slot, log) {
         Ok(s) if s.success() => return Ok(()),
-        _ => {}
+        Ok(s) => log(format!(
+            "winget exited {:?} — falling back to direct download", s.code()
+        )),
+        Err(e) => log(format!("winget unavailable ({e}) — falling back to direct download")),
     }
 
-    // Fall back to downloading the installer and running it silently
+    // ── Direct download fallback ───────────────────────────────────────────
+    log("Downloading OllamaSetup.exe…".to_string());
     let bytes = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()?
@@ -789,14 +774,18 @@ fn install_ollama_windows() -> Result<()> {
         .bytes()
         .context("Reading OllamaSetup.exe")?;
 
+    log(format!(
+        "Downloaded OllamaSetup.exe ({:.1} MB) — running silent installer…",
+        bytes.len() as f64 / 1_048_576.0
+    ));
     let tmp = std::env::temp_dir().join("OllamaSetup.exe");
     fs::write(&tmp, &bytes).context("Writing OllamaSetup.exe")?;
 
+    // /S = NSIS silent install; installer has no useful stdout, so inherit.
     let status = Command::new(&tmp)
-        .arg("/S") // silent install
+        .arg("/S")
         .status()
         .context("Running OllamaSetup.exe")?;
-
     if !status.success() {
         bail!("OllamaSetup.exe exited {:?}", status.code());
     }
@@ -804,8 +793,63 @@ fn install_ollama_windows() -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn install_ollama_windows() -> Result<()> {
+fn install_ollama_windows_logged<F>(
+    _stdin_slot: &Arc<Mutex<Option<SyncSender<String>>>>,
+    _log: &F,
+) -> Result<()>
+where
+    F: Fn(String) + Send + Clone + 'static,
+{
     bail!("Windows Ollama install called on non-Windows platform");
+}
+
+#[cfg(unix)]
+fn install_ollama_unix_logged<F>(
+    stdin_slot: &Arc<Mutex<Option<SyncSender<String>>>>,
+    log: &F,
+) -> Result<()>
+where
+    F: Fn(String) + Send + Clone + 'static,
+{
+    // Download install.sh into a temp file (we can't pipe it via stdin
+    // because spawn_logged_cmd takes over stdin for the GUI input bar).
+    log("Downloading Ollama install.sh…".to_string());
+    let script = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?
+        .get("https://ollama.com/install.sh")
+        .send()
+        .context("Downloading Ollama install script")?
+        .error_for_status()
+        .context("Ollama install script returned error")?
+        .text()
+        .context("Reading Ollama install script")?;
+
+    let tmp = std::env::temp_dir().join("ollama_install.sh");
+    fs::write(&tmp, &script).context("Writing ollama_install.sh")?;
+    set_executable(&tmp)?;
+
+    log("Running Ollama install.sh…".to_string());
+    let mut cmd = Command::new("sh");
+    cmd.arg(&tmp);
+    let s = spawn_logged_cmd(&mut cmd, stdin_slot, log)
+        .context("Running Ollama install script")?;
+    let _ = fs::remove_file(&tmp);
+    if !s.success() {
+        bail!("Ollama install script exited {:?}", s.code());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn install_ollama_unix_logged<F>(
+    _stdin_slot: &Arc<Mutex<Option<SyncSender<String>>>>,
+    _log: &F,
+) -> Result<()>
+where
+    F: Fn(String) + Send + Clone + 'static,
+{
+    bail!("Unix Ollama install called on non-Unix platform");
 }
 
 /// CLI version — prints status but does not fail if Ollama install fails.
@@ -815,7 +859,10 @@ fn ensure_ollama_cli() {
         return;
     }
     println!("{} Installing Ollama...", "→".blue().bold());
-    match install_ollama_silent() {
+    // Provide a dummy stdin slot and a println-based logger so the same
+    // install_ollama_logged path is used for all contexts.
+    let stdin_slot = Arc::new(Mutex::new(None::<SyncSender<String>>));
+    match install_ollama_logged(&stdin_slot, &|msg: String| println!("{msg}")) {
         Ok(()) => println!("{} Ollama installed.", "✓".green()),
         Err(e) => println!(
             "{} Ollama install failed: {e}\n  Install manually from https://ollama.com",

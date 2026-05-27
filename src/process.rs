@@ -89,6 +89,12 @@ pub fn start(cfg: &AppConfig, follow_logs: bool) -> Result<()> {
         "--port",
         &cfg.server.port.to_string(),
     ]);
+    // Force UTF-8 I/O regardless of system locale.
+    // Without this, Python 3 on Windows defaults to cp1252 and LiteLLM's
+    // startup banner (which contains characters outside that range) triggers:
+    //   UnicodeEncodeError: 'charmap' codec can't encode characters …
+    cmd.env("PYTHONUTF8", "1")
+       .env("PYTHONIOENCODING", "utf-8");
     if let Some(db_url) = effective_db_url(&cfg.server) {
         cmd.env("DATABASE_URL", db_url);
     }
@@ -102,6 +108,7 @@ pub fn start(cfg: &AppConfig, follow_logs: bool) -> Result<()> {
     write_pid(pid)?;
     std::mem::forget(child);
 
+    tracing::info!("LiteLLM started (PID {})", pid);
     println!("{} LiteLLM started (PID {}).", "✓".green().bold(), pid);
 
     if !follow_logs {
@@ -136,6 +143,7 @@ pub fn stop() -> Result<()> {
             kill_process(pid)
                 .with_context(|| format!("Terminating PID {}", pid))?;
 
+            tracing::info!("LiteLLM stopped (PID {})", pid);
             println!("{} Terminated LiteLLM (PID {}).", "✓".green().bold(), pid);
             let _ = fs::remove_file(pid_file_path());
         }
