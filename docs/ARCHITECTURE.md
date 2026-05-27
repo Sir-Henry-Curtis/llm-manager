@@ -33,6 +33,18 @@ llm-manager is a single Rust binary that manages two external processes (Ollama 
     └───────────┘ └───────────┘ └─────────────────────┘
 ```
 
+## Companion docs
+
+This file is the high-level map. More specific maintenance rules live in:
+
+- [GUI State and Threading](GUI_STATE_AND_THREADING.md)
+- [Process and Console I/O](PROCESS_AND_CONSOLE_IO.md)
+- [Config and LiteLLM YAML](CONFIG_AND_LITELLM_YAML.md)
+- [Provider Integrations](PROVIDER_INTEGRATIONS.md)
+- [Observability and Stats](OBSERVABILITY_AND_STATS.md)
+- [Security Model](SECURITY_MODEL.md)
+- [Release and Packaging](RELEASE_AND_PACKAGING.md)
+
 ## Module map
 
 | Module | Responsibility |

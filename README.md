@@ -161,6 +161,10 @@ command = "/usr/local/bin/mcp-filesystem"
 args = ["--root", "/home/user/projects"]
 ```
 
+## Design and maintenance docs
+
+Maintainer-focused design docs live in [docs/](docs/README.md). Start there for architecture, GUI threading, process I/O, config/YAML generation, provider integrations, observability, security, and release packaging notes.
+
 ## Versioning
 
 This project follows [Semantic Versioning](https://semver.org):

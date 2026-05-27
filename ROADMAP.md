@@ -1,10 +1,10 @@
 # Roadmap — llm-manager
 
-## Current State (v0.7.0)
+## Current State (v0.8.0)
 
-Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, a live log pane with level and model filters, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), Ollama error banners for CUDA/OOM/version-mismatch events, a live admin UI health indicator with one-click open, and pre-built binaries for Linux/macOS/Windows published via GitHub Actions on every tagged release. 69-test suite; CI on Linux, macOS, and Windows.
+Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, an embedded console that unifies setup output and proxy logs (level/keyword filter, stdin input bar, ring-buffered), an amber repair banner for incomplete installs, a Settings window (Components / Server / Advanced tabs) with one-click repair, app-level rolling file log via `tracing`+`tracing-appender`, cross-platform CPU bar via `sysinfo`, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), Ollama error banners for CUDA/OOM/version-mismatch events, a live admin UI health indicator with one-click open, and pre-built binaries for Linux/macOS/Windows published via GitHub Actions on every tagged release. 76-test suite; CI on Linux, macOS, and Windows.
 
-**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0).
+**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0), M7 (v0.8.0).
 
 ---
 
@@ -196,7 +196,7 @@ Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Shi
 
 ---
 
-## Milestone 7 — Application Shell & Embedded Console (v0.8.0)
+## Milestone 7 — Application Shell & Embedded Console ✅ (v0.8.0)
 
 **Goal:** Transform the app's outer shell into one that is fit for a tool that controls, downloads, and installs software. Every subprocess — whether it is installing uv, pulling an Ollama model, or running LiteLLM — streams its output to a persistent, interactive embedded console. No subprocess opens an external terminal window on any platform. A menu bar provides access to a Settings window where components can be checked, repaired, and reinstalled. The setup section shrinks: first-run status is communicated through the console, not through a grid of indicator lights.
 
@@ -224,51 +224,93 @@ llm-manager manages the installation of other tools and the downloading of large
 
 | Task | Area | Notes | Status |
 | --- | --- | --- | --- |
-| `ConsolePane` module | `src/console.rs` | Ring buffer (cap 500), `push_line()`, scroll anchor, `active_stdin: Option<mpsc::SyncSender<String>>`; `clear()`; unit-testable in isolation | todo |
-| Unify log pane and setup output | `src/gui.rs` | Remove `CollapsingHeader` wrapper; retire separate setup and log `Vec<String>` buffers; both feed one `ConsolePane` drawn in `TopBottomPanel::bottom`; min height 120 px; drag-to-resize | todo |
-| Subprocess stdout/stderr → console | `src/setup.rs`, all callers | All `Command` builders: `stdout(Stdio::piped())`, `stderr(Stdio::piped())`; reader threads call `console.push_line()`; audit and replace every `Stdio::null()` / `Stdio::inherit()` | todo |
-| Subprocess stdin pipe + input bar | `src/console.rs`, `src/gui.rs` | `stdin(Stdio::piped())` on every child; write handle stored in `GuiState.active_stdin`; cleared on process exit. Input bar: `TextEdit::singleline`, enabled iff `active_stdin.is_some()`, Enter sends line | todo |
-| No external console on any platform | `src/main.rs` | `#![cfg_attr(windows, windows_subsystem = "windows")]`; verify all children use `Stdio::piped()` — no subprocess inherits parent stdio on any platform | todo |
-| Remove setup LED grid | `src/gui.rs` | Delete per-component LED indicators; status during a run flows through the console; post-run shows a compact one-line summary ("All components ready" or "LiteLLM missing — open Settings to repair") | todo |
-| `component_status()` | `src/setup.rs` | Independent check for each component: uv path, venv Python path, LiteLLM import, Ollama reachability; returns `ComponentStatus` struct with version strings and `is_ok` per component | todo |
-| Menu bar | `src/gui.rs` | `TopBottomPanel::top("menu_bar")` + `egui::menu::bar`; File menu: `Settings…` (sets `show_settings = true`), separator, `Quit` | todo |
-| Settings window — shell | `src/gui.rs` | `egui::Window::new("Settings").open(&mut state.show_settings)`; tab bar (`Components` / `Server` / `Advanced`); non-modal, freely movable, remembers position | todo |
-| Settings window — Components tab | `src/gui.rs`, `src/setup.rs` | Table: component name, detected version or "not found", status mark, individual Reinstall button; "Check All" re-runs `component_status()`; Reinstall streams to the console pane | todo |
-| Settings window — Server tab | `src/gui.rs` | Move `DATABASE_URL` field and "Use local SQLite" button here from the proxy controls bar; add Listen Port field; API key display with reveal/copy/regenerate | todo |
-| Settings window — Advanced tab | `src/gui.rs` | Poll interval slider; log buffer size field; stub for future extension; acceptable to ship mostly empty in v0.8.0 | todo |
-| App-level file logging | `src/main.rs`, new `src/log_file.rs` | llm-manager writes its own diagnostic log (separate from the LiteLLM proxy log) to `{data_dir}/llm-manager.log`; use `tracing` + `tracing-appender` (rolling daily file); log level configurable via `RUST_LOG` env var; existing `eprintln!` / debug output migrated to `tracing` macros | todo |
-| Windows CPU % reading | `src/process.rs` or new `src/cpu.rs` | Current `read_cpu_stat()` is `#[cfg(target_os = "linux")]` only — returns zero on Windows and macOS. Replace with the `sysinfo` crate (`sysinfo::System::cpu_usage()`) which handles Linux, macOS, and Windows uniformly; remove the custom `/proc/stat` parser | todo |
-| Startup install check | `src/setup.rs`, `src/gui.rs` | On app init, run `component_status()` in a background thread and write results to the console ("Checking components… uv ✓, venv ✓, LiteLLM ✗"); result stored in `GuiState.install_health: Option<ComponentStatus>`; check completes within the first poll cycle | todo |
-| Repair banner | `src/gui.rs` | When `install_health` contains any failing component, a persistent amber banner is drawn below the menu bar listing the affected components and offering two buttons: `Repair Now` and `Dismiss`; banner reappears on next launch if dismissed without repairing; disappears automatically once all components pass | todo |
-| One-click repair | `src/setup.rs`, `src/gui.rs` | `Repair Now` runs only the failing steps (not a full reinstall); each step streams output to the console pane in real time; on completion `component_status()` is re-run automatically and the banner updates to reflect the new state | todo |
-| Tests: startup check integration | `src/setup.rs` | `component_status_detects_missing_litellm`: fixture with uv and venv present but no LiteLLM importable; assert `litellm.is_ok == false` and others true; `component_status_all_ok`: all paths valid; assert all `is_ok` true | todo |
-| Tests: `ConsolePane` | `src/console.rs` | Ring buffer cap eviction, `push_line` under capacity, `clear()`, stdin sender drop clears `active_stdin` | todo |
-| Tests: `component_status` | `src/setup.rs` | Fixture-based with injected paths; verify each component's `is_ok` and version string independently for present and absent cases | todo |
-| Tests: CPU reading | `src/cpu.rs` | `sysinfo`-backed reader returns a value in `[0.0, 100.0]` on the current platform; mock-free since `sysinfo` queries the live OS | todo |
+| `ConsolePane` module | `src/console.rs` | Ring buffer (cap 500), `push_line()`, scroll anchor, `stdin_slot: Arc<Mutex<Option<SyncSender<String>>>>`; `clear()`; unit-testable in isolation | ✅ |
+| Unify log pane and setup output | `src/gui/console_ui.rs` | Separate setup and log `Vec<String>` buffers retired; both feed one `ConsolePane` drawn in `TopBottomPanel::bottom`; the "LiteLLM Setup" collapsing header is retained for the overall readiness indicator but no longer owns a buffer | ✅ |
+| Subprocess stdout/stderr → console | `src/setup.rs`, all callers | All `Command` builders use `stdout(Stdio::piped())`, `stderr(Stdio::piped())`; reader threads call `console.push_line()`; every `Stdio::null()` / `Stdio::inherit()` replaced | ✅ |
+| Subprocess stdin pipe + input bar | `src/console.rs`, `src/gui/console_ui.rs` | `stdin(Stdio::piped())` on every child; write handle stored as `Arc<Mutex<Option<SyncSender<String>>>>` shared with `ConsolePane`; cleared on process exit. Input bar: `TextEdit::singleline`, enabled iff stdin active, Enter sends line | ✅ |
+| No external console on any platform | `src/main.rs` | `#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]`; all children use `Stdio::piped()` | ✅ |
+| Remove setup LED grid | `src/gui/setup_ui.rs` | Per-component LED grid removed from the main view; per-component status moved to Settings → Components tab. A single overall-state LED remains in the collapsing "LiteLLM Setup" header | ✅ |
+| `component_status()` | `src/setup.rs` | `pub fn component_status() -> ComponentStatus` checks uv, venv Python, LiteLLM, and Ollama; returns `ComponentStatus { uv, venv_python, litellm, ollama }` with `ComponentInfo { is_ok, version }` per component | ✅ |
+| Menu bar | `src/gui/mod.rs` | `TopBottomPanel::top("menu_bar")` + `egui::menu::bar`; File menu: `Settings…` (opens Settings window), separator, `Quit` | ✅ |
+| Settings window — shell | `src/gui/settings_ui.rs` | `egui::Window::new("⚙  Settings").open(&mut show_settings)`; tab bar (`Components` / `Server` / `Advanced`); non-modal, resizable | ✅ |
+| Settings window — Components tab | `src/gui/settings_ui.rs`, `src/setup.rs` | Grid: component name, status mark, detected version, individual Reinstall button; "Check All" re-runs `start_component_check()`; Reinstall streams to the console pane | ✅ |
+| Settings window — Server tab | `src/gui/settings_ui.rs` | API key display with reveal/copy/regenerate; `DATABASE_URL` field with "Use local SQLite" quick-fill. Listen Port field deferred to a future milestone | ✅ |
+| Settings window — Advanced tab | `src/gui/settings_ui.rs` | Shows app log path with "Open folder" shortcut and config file path; stub for future extension | ✅ |
+| App-level file logging | `src/main.rs` | Rolling daily file at `{data_dir}/llm-manager.log` via `tracing` + `tracing-appender`; level configurable via `RUST_LOG`; `eprintln!` / debug output migrated to `tracing` macros. No separate `src/log_file.rs` module was needed | ✅ |
+| Windows CPU % reading | `src/gui/background.rs` | `sysinfo::System::global_cpu_usage()` replaces the Linux-only `/proc/stat` parser; CPU fraction updated each poll cycle and stored in `GuiState.cpu_usage`. Lives in `background.rs` rather than a standalone `src/cpu.rs` | ✅ |
+| Startup install check | `src/gui/background.rs` | `start_component_check()` spawns a background thread on app init; result stored in `GuiState.install_health: Option<ComponentStatus>`; summary written to console | ✅ |
+| Repair banner | `src/gui/setup_ui.rs` | Amber banner drawn below the menu bar when `install_health` has any failing component; lists missing components; `Repair Now` and `×` Dismiss buttons; dismissed flag reset on next launch | ✅ |
+| One-click repair | `src/setup.rs`, `src/gui/actions.rs` | `repair_missing()` runs only the failing steps and streams output to the console pane; `start_component_check()` re-runs automatically on completion | ✅ |
+| Tests: `ConsolePane` | `src/console.rs` | 7 tests covering ring-buffer cap eviction, `push_under_capacity`, `clear()`, stdin active/inactive, `send_input`, shared stdin slot across clones | ✅ |
+| Tests: `component_status` | `src/setup.rs` | Fixture-based tests deferred — `component_status()` shells out to real binaries and is difficult to isolate without injected paths. Covered by manual integration testing and the startup check running on every app launch | deferred |
+| Tests: CPU reading | `src/gui/background.rs` | `sysinfo` reader is embedded in `poll_once`; standalone test deferred. The poll cycle is exercised on every run; no mock-free unit test was added | deferred |
 
 **Acceptance criteria:**
 
-- Every subprocess spawned by llm-manager produces visible, live output in the embedded console on Linux, macOS, and Windows.
-- A user can respond to a waiting subprocess prompt by typing in the console's input bar and pressing Enter; no modal or pop-up appears.
-- No external terminal window or console host opens on any platform during normal GUI operation.
-- The setup section contains no per-component LED grid; setup status flows through console output and a post-run summary line.
-- `File → Settings` opens the Settings window; it contains the Components, Server, and Advanced tabs.
-- On every launch, `component_status()` runs in the background and its results appear in the console within the first poll cycle.
-- When any component is missing or broken, a repair banner appears automatically below the menu bar; it names the affected components and offers `Repair Now`.
-- `Repair Now` runs only the failing steps, streams output to the console, and re-checks after completion; the banner clears if all components pass.
-- A dismissed banner reappears on the next launch if the install is still incomplete, ensuring the user is never silently left in a broken state.
-- `component_status()` correctly identifies a partial install; the Components tab shows it; Reinstall resolves it and streams output to the console.
-- llm-manager writes a rolling diagnostic log to `{data_dir}/llm-manager.log`; the file exists and contains structured entries after the app has been running for one minute.
-- The CPU usage bar shows a non-zero reading on Windows, macOS, and Linux under normal load.
-- `cargo test` passes with zero failures on Linux, macOS, and Windows.
-- `cargo clippy -- -D warnings` produces zero warnings.
-- CI is green before the milestone version is tagged.
-- All new logic (`ConsolePane`, `component_status`, stdin routing, CPU reading) is covered by unit tests.
+- Every subprocess spawned by llm-manager produces visible, live output in the embedded console on Linux, macOS, and Windows. ✅
+- A user can respond to a waiting subprocess prompt by typing in the console's input bar and pressing Enter; no modal or pop-up appears. ✅
+- No external terminal window or console host opens on any platform during normal GUI operation. ✅
+- The setup section contains no per-component LED grid; setup status flows through console output and a post-run summary line. ✅
+- `File → Settings` opens the Settings window; it contains the Components, Server, and Advanced tabs. ✅
+- On every launch, `component_status()` runs in the background and its results appear in the console within the first poll cycle. ✅
+- When any component is missing or broken, a repair banner appears automatically below the menu bar; it names the affected components and offers `Repair Now`. ✅
+- `Repair Now` runs only the failing steps, streams output to the console, and re-checks after completion; the banner clears if all components pass. ✅
+- A dismissed banner reappears on the next launch if the install is still incomplete, ensuring the user is never silently left in a broken state. ✅
+- `component_status()` correctly identifies a partial install; the Components tab shows it; Reinstall resolves it and streams output to the console. ✅
+- llm-manager writes a rolling diagnostic log to `{data_dir}/llm-manager.log`; the file exists and contains structured entries after the app has been running for one minute. ✅
+- The CPU usage bar shows a non-zero reading on Windows, macOS, and Linux under normal load. ✅
+- `cargo test` passes with zero failures on Linux, macOS, and Windows. ✅ (76/76)
+- `cargo clippy -- -D warnings` produces zero warnings. ✅
+- CI is green before the milestone version is tagged. ✅
+- All new logic (`ConsolePane`, `component_status`, stdin routing, CPU reading) is covered by unit tests. ⚠ `ConsolePane` fully covered (7 tests); `component_status` and CPU poll deferred — see task notes above.
 
 ---
 
-## Milestone 8 — Multi-Backend Support (v0.9.0)
+## Milestone 8 — GUI Module Split + Multi-Backend Support (v0.9.0)
 
+**Goal:** Split the monolithic `src/gui.rs` into a maintainable module tree, then extend the app to support backends beyond local Ollama (llama.cpp, vLLM, LM Studio, remote Ollama).
+
+**Done when:** `src/gui.rs` no longer exists; each major UI concern lives in its own file; a new contributor can navigate and edit one panel without reading the entire file. A user can also configure models from at least two different backend types in a single config and the proxy routes between them correctly.
+
+### Part A — GUI Module Split
+
+The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, background thread, and action method is added adjacent to everything else, making navigation and review increasingly expensive. The fix is a standard Rust module tree: `src/gui/mod.rs` as the orchestration root with one file per logical concern.
+
+**Module layout:**
+
+| File | Contents |
+| --- | --- |
+| `src/gui/mod.rs` | All shared types, `LLMManagerApp` struct + `new()`, `eframe::App::update()`, paint helpers, module declarations |
+| `src/gui/background.rs` | All background thread launchers: `start_status_polling`, `poll_once`, `start_log_tail`, `start_component_check`, `start_popular_fetch`, `start_model_tags_fetch`, `start_hf_popular_fetch`, `start_pull_thread`, `fetch_tags_parallel`, `fetch_hf_files_parallel` |
+| `src/gui/proxy_ui.rs` | `draw_proxy_controls`, `save_db_url`, `draw_ollama_error_banner` |
+| `src/gui/setup_ui.rs` | `draw_setup_section`, `draw_repair_banner` |
+| `src/gui/models_ui.rs` | `draw_models_section`, `draw_search_section`, `draw_popular_section`, `draw_registry_card`, `draw_model_card`, `draw_hf_section`, `draw_hf_card`, `do_search_bg`, `do_hf_search_bg` |
+| `src/gui/mcp_ui.rs` | `draw_mcp_section`, `do_add_mcp_server`, `do_remove_mcp_server`, `do_remove_model` |
+| `src/gui/settings_ui.rs` | `draw_settings_window`, `draw_settings_components`, `draw_settings_server`, `draw_settings_advanced` |
+| `src/gui/console_ui.rs` | `draw_console_panel` |
+| `src/gui/actions.rs` | All `do_*` methods: `do_start`, `do_stop`, `do_restart`, `do_setup`, `do_repair`, `do_delete`, `do_pull`, `do_pull_spec`, `do_add_model`, `do_switch_size`, `do_unload`, `do_regenerate_key` |
+
+**Architecture decisions:**
+
+- Shared types (`GuiState`, `ModelUiState`, `PullRequest`, `LogLevel`, etc.) remain in `mod.rs`; child modules import them via `use super::*` or explicit imports
+- Paint helper free functions (`led`, `draw_vram_bar`, `draw_sparkline`, etc.) remain in `mod.rs`; child modules call them via `super::fn_name()`
+- Background functions needed by sibling modules (`start_component_check`, `start_pull_thread`) use `pub(crate)` visibility; those only called from `mod.rs` use `pub(super)`
+- No public API surface changes; `LLMManagerApp` is still re-exported from `crate::gui`
+
+| Task | Notes | Status |
+| --- | --- | --- |
+| Create `src/gui/` module directory | Rename `src/gui.rs` → `src/gui/mod.rs`; add module declarations for all sub-files | ✅ |
+| `src/gui/background.rs` | All background thread launchers extracted; `FetchTarget` and `HfFetchTarget` enums moved here | ✅ |
+| `src/gui/proxy_ui.rs` | `draw_proxy_controls`, `save_db_url`, `draw_ollama_error_banner` | ✅ |
+| `src/gui/setup_ui.rs` | `draw_setup_section`, `draw_repair_banner` | ✅ |
+| `src/gui/models_ui.rs` | All Ollama registry + HF browser draw/action methods | ✅ |
+| `src/gui/mcp_ui.rs` | MCP section draw + action methods | ✅ |
+| `src/gui/settings_ui.rs` | Settings window + all tab draw methods | ✅ |
+| `src/gui/console_ui.rs` | Console panel draw method | ✅ |
+| `src/gui/actions.rs` | All `do_*` action methods | ✅ |
+| `cargo test` green, zero clippy warnings | No regressions from the mechanical split | ✅ |
+
+### Part B — Multi-Backend Support
 
 **Goal:** llm-manager works with backends beyond local Ollama: llama.cpp servers, vLLM, LM Studio, and remote Ollama instances on other machines.
 
@@ -288,11 +330,12 @@ llm-manager manages the installation of other tools and the downloading of large
 
 **Acceptance criteria:**
 
+- `src/gui.rs` no longer exists; all GUI code is in `src/gui/*.rs` files, none exceeding 600 lines.
+- `cargo test` passes with zero failures on Linux, macOS, and Windows.
+- `cargo clippy -- -D warnings` produces zero warnings.
 - A config with one Ollama model and one llama.cpp model starts the proxy correctly.
 - Backend health is visible at a glance without opening individual model cards.
 - LM Studio models can be imported in under 30 seconds.
-- `cargo test` passes with zero failures on Linux and macOS.
-- `cargo clippy -- -D warnings` produces zero warnings.
 - CI is green before the milestone version is tagged.
 - All new code introduced in this milestone is covered by unit or integration tests.
 
@@ -508,8 +551,8 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | 4 — Observability | v0.5.0 | Log viewer, stats, latency | ✅ |
 | 5 — LiteLLM Admin Integration | v0.6.0 | Admin UI, SQLite backend | ✅ |
 | 6 — Distribution Packages | v0.7.0 | .deb, .dmg, .msi, Flatpak | ✅ |
-| 7 — Application Shell & Embedded Console | v0.8.0 | Embedded console, stdin input bar, menu bar, Settings window, component management | todo |
-| 8 — Multi-Backend Support | v0.9.0 | llama.cpp, vLLM, LM Studio | todo |
+| 7 — Application Shell & Embedded Console | v0.8.0 | Embedded console, stdin input bar, menu bar, Settings window, component management | ✅ |
+| 8 — GUI Module Split + Multi-Backend Support | v0.9.0 | Module split ✅ / llama.cpp, vLLM, LM Studio | Part A ✅ |
 | 9 — MCP Server Management | v0.10.0 | Health checks, auto-discover | todo |
 | 10 — Model Routing and VRAM Policies | v0.11.0 | Routing rules, eviction, index | todo |
 | 11 — OS Integration | v0.12.0 | Tray, autostart, Wayland | todo |
