@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 mod actions;
+mod backends_ui;
 mod background;
 mod console_ui;
 mod mcp_ui;
@@ -14,15 +15,15 @@ mod setup_ui;
 // Bring background thread launchers into this module's namespace so update()
 // can call them as plain functions without a module prefix.
 use background::{
-    start_component_check, start_hf_popular_fetch, start_log_tail, start_model_tags_fetch,
-    start_popular_fetch, start_status_polling,
+    start_component_check, start_hf_popular_fetch, start_log_tail, start_lmstudio_scan,
+    start_model_tags_fetch, start_popular_fetch, start_status_polling,
 };
 
 // ---------------------------------------------------------------------------
 // Imports
 // ---------------------------------------------------------------------------
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, BackendType};
 use crate::console::ConsolePane;
 use crate::{gpu, ollama, setup, stats};
 use egui::{Align, Color32, Layout, RichText};
@@ -81,6 +82,16 @@ pub struct PullRequest {
     pub ollama_base: String,
 }
 
+/// Online/latency status for a non-Ollama backend server, polled each cycle.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BackendHealth {
+    pub online: bool,
+    /// Round-trip time of the last successful ping, or `None` if offline.
+    /// Reserved for future latency display in the backend health indicator.
+    #[allow(dead_code)]
+    pub latency_ms: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelUiState {
     pub name: String,
@@ -88,6 +99,8 @@ pub struct ModelUiState {
     pub description: String,
     pub ollama_base: String,
     pub size_hint: String,
+    /// Routing backend — controls which actions are available in the card.
+    pub backend: BackendType,
     pub status: ModelStatus,
     /// Disk size in bytes from /api/tags; 0 = not yet known.
     pub size_bytes: u64,
@@ -98,6 +111,7 @@ pub struct ModelUiState {
     /// True once a remote digest check has been started for this model.
     pub update_check_started: bool,
     /// Available size tags for this model family fetched from the Ollama registry.
+    /// Always `None` for non-Ollama backends (no registry to query).
     pub available_tags: Option<Vec<String>>,
     pub tags_loading: bool,
 }
@@ -176,6 +190,11 @@ pub struct GuiState {
     pub install_health: Option<setup::ComponentStatus>,
     // True once the user has dismissed the repair banner this session
     pub repair_dismissed: bool,
+    // Non-Ollama backend health — keyed by api_base URL, polled each cycle
+    pub backend_health: HashMap<String, BackendHealth>,
+    // LM Studio models discovered on disk (populated once at startup)
+    pub lmstudio_models: Vec<crate::backends::LmStudioModel>,
+    pub lmstudio_scan_done: bool,
 }
 
 impl GuiState {
@@ -183,19 +202,30 @@ impl GuiState {
         let models = cfg
             .models
             .iter()
-            .map(|m| ModelUiState {
-                name: m.name.clone(),
-                ollama_model: m.ollama_model.clone(),
-                description: m.description.clone(),
-                ollama_base: m.ollama_base.clone(),
-                size_hint: m.size_hint.clone(),
-                status: ModelStatus::Unknown,
-                size_bytes: 0,
-                digest: String::new(),
-                update_available: None,
-                update_check_started: false,
-                available_tags: None,
-                tags_loading: true,
+            .map(|m| {
+                let is_ollama = m.backend.is_ollama();
+                ModelUiState {
+                    name: m.name.clone(),
+                    ollama_model: m.ollama_model.clone(),
+                    description: m.description.clone(),
+                    ollama_base: m.ollama_base.clone(),
+                    size_hint: m.size_hint.clone(),
+                    backend: m.backend.clone(),
+                    // Non-Ollama models start as Available (health is checked separately).
+                    // Ollama models start as Unknown until the status poll runs.
+                    status: if is_ollama {
+                        ModelStatus::Unknown
+                    } else {
+                        ModelStatus::Available
+                    },
+                    size_bytes: 0,
+                    digest: String::new(),
+                    update_available: None,
+                    update_check_started: false,
+                    // Non-Ollama backends have no registry tags to fetch.
+                    available_tags: if is_ollama { None } else { Some(Vec::new()) },
+                    tags_loading: is_ollama,
+                }
             })
             .collect();
 
@@ -242,6 +272,9 @@ impl GuiState {
             ollama_error_banner: None,
             install_health: None,
             repair_dismissed: false,
+            backend_health: HashMap::new(),
+            lmstudio_models: Vec::new(),
+            lmstudio_scan_done: false,
         }
     }
 }
@@ -278,6 +311,14 @@ pub struct LLMManagerApp {
     pub(super) log_model_filter: String,
     pub(super) console_input: String,
     log_tail_started: bool,
+    // "Add Backend Model" form state
+    pub(super) add_backend_name: String,
+    pub(super) add_backend_model: String,
+    pub(super) add_backend_url: String,
+    pub(super) add_backend_type: BackendType,
+    pub(super) add_backend_key: String,
+    pub(super) add_backend_error: Option<String>,
+    lmstudio_scan_started: bool,
 }
 
 impl LLMManagerApp {
@@ -314,6 +355,13 @@ impl LLMManagerApp {
             log_model_filter: String::new(),
             console_input: String::new(),
             log_tail_started: false,
+            add_backend_name: String::new(),
+            add_backend_model: String::new(),
+            add_backend_url: BackendType::LlamaCpp.default_base(),
+            add_backend_type: BackendType::LlamaCpp,
+            add_backend_key: String::new(),
+            add_backend_error: None,
+            lmstudio_scan_started: false,
         }
     }
 }
@@ -343,6 +391,10 @@ impl eframe::App for LLMManagerApp {
         if !self.component_check_started {
             self.component_check_started = true;
             start_component_check(Arc::clone(&self.state), ctx.clone());
+        }
+        if !self.lmstudio_scan_started {
+            self.lmstudio_scan_started = true;
+            start_lmstudio_scan(Arc::clone(&self.state), ctx.clone());
         }
 
         ctx.request_repaint_after(Duration::from_secs(3));
@@ -443,6 +495,8 @@ impl eframe::App for LLMManagerApp {
                     self.draw_setup_section(ui, ctx);
                     ui.add_space(8.0);
                     self.draw_models_section(ui, ctx);
+                    ui.add_space(8.0);
+                    self.draw_backends_section(ui, ctx);
                     ui.add_space(8.0);
                     self.draw_mcp_section(ui);
                     ui.add_space(8.0);

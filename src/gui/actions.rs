@@ -1,7 +1,7 @@
 //! All `do_*` action methods — background-thread launchers for proxy lifecycle,
 //! model downloads, size switches, and key rotation.
 
-use crate::config::{config_path, AppConfig, ModelConfig};
+use crate::config::{config_path, AppConfig, BackendType, ModelConfig};
 use crate::{ollama, process, setup};
 use std::sync::Arc;
 use std::thread;
@@ -223,6 +223,7 @@ impl LLMManagerApp {
             ollama_base: OLLAMA_DEFAULT_BASE.to_string(),
             description: String::new(),
             size_hint: String::new(),
+            ..Default::default()
         });
         if let Err(e) = self.config.save(&config_path()) {
             eprintln!("Failed to save config: {e}");
@@ -237,6 +238,7 @@ impl LLMManagerApp {
                 description: String::new(),
                 ollama_base: OLLAMA_DEFAULT_BASE.to_string(),
                 size_hint: String::new(),
+                backend: BackendType::Ollama,
                 status: ModelStatus::Pulling {
                     fraction: 0.0,
                     text: "Preparing…".to_string(),
@@ -398,6 +400,65 @@ impl LLMManagerApp {
         }
         if self.state.lock().unwrap().litellm_pid_alive {
             self.do_restart(ctx);
+        }
+    }
+
+    /// Add a non-Ollama backend model to the config and update the GUI state.
+    /// No pull is initiated — the model is served by an external server.
+    pub(super) fn do_add_backend_model(
+        &mut self,
+        ctx: egui::Context,
+        display_name: String,
+        model_name: String,
+        api_base: String,
+        backend: BackendType,
+        api_key: Option<String>,
+    ) {
+        // Avoid duplicates
+        if self.config.models.iter().any(|m| m.name == display_name) {
+            return;
+        }
+
+        self.config.models.push(ModelConfig {
+            name: display_name.clone(),
+            ollama_model: model_name.clone(),
+            ollama_base: api_base.clone(),
+            description: String::new(),
+            size_hint: String::new(),
+            backend: backend.clone(),
+            api_key: api_key.clone(),
+        });
+        if let Err(e) = self.config.save(&config_path()) {
+            eprintln!("Failed to save config: {e}");
+            return;
+        }
+
+        {
+            let mut s = self.state.lock().unwrap();
+            s.models.push(ModelUiState {
+                name: display_name,
+                ollama_model: model_name,
+                description: String::new(),
+                ollama_base: api_base,
+                size_hint: String::new(),
+                backend,
+                // Non-Ollama: no pull needed — set Available immediately.
+                status: ModelStatus::Available,
+                size_bytes: 0,
+                digest: String::new(),
+                update_available: None,
+                update_check_started: false,
+                available_tags: Some(Vec::new()),
+                tags_loading: false,
+            });
+        }
+
+        // Restart LiteLLM so the new backend entry propagates to the YAML.
+        let is_running = self.state.lock().unwrap().litellm_pid_alive;
+        if is_running {
+            self.do_restart(ctx);
+        } else {
+            ctx.request_repaint();
         }
     }
 

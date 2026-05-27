@@ -5,6 +5,7 @@
     windows_subsystem = "windows"
 )]
 
+mod backends;
 mod config;
 mod console;
 mod gpu;
@@ -328,6 +329,7 @@ fn cmd_config_add_model(
         ollama_base,
         description,
         size_hint: String::new(),
+        ..Default::default()
     });
     cfg.save(&config_path())?;
     println!("{} Added model '{}'.", "✓".green().bold(), name.cyan());

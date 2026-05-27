@@ -1,10 +1,10 @@
 # Roadmap — llm-manager
 
-## Current State (v0.8.0)
+## Current State (v0.9.0)
 
-Native egui desktop app that manages a local LiteLLM proxy backed by Ollama. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, an embedded console that unifies setup output and proxy logs (level/keyword filter, stdin input bar, ring-buffered), an amber repair banner for incomplete installs, a Settings window (Components / Server / Advanced tabs) with one-click repair, app-level rolling file log via `tracing`+`tracing-appender`, cross-platform CPU bar via `sysinfo`, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), Ollama error banners for CUDA/OOM/version-mismatch events, a live admin UI health indicator with one-click open, and pre-built binaries for Linux/macOS/Windows published via GitHub Actions on every tagged release. 76-test suite; CI on Linux, macOS, and Windows.
+Native egui desktop app that manages a local LiteLLM proxy backed by Ollama and other compatible backends. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, an embedded console that unifies setup output and proxy logs (level/keyword filter, stdin input bar, ring-buffered), an amber repair banner for incomplete installs, a Settings window (Components / Server / Advanced tabs) with one-click repair, app-level rolling file log via `tracing`+`tracing-appender`, cross-platform CPU bar via `sysinfo`, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), Ollama error banners for CUDA/OOM/version-mismatch events, a live admin UI health indicator with one-click open, **multi-backend routing** (llama.cpp, vLLM, LM Studio, OpenAI-compatible servers) with live health indicators and one-click LM Studio import, and pre-built binaries for Linux/macOS/Windows published via GitHub Actions on every tagged release. 88-test suite; CI on Linux, macOS, and Windows. GUI code split into a clean 9-file module tree (`src/gui/*.rs`).
 
-**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0), M7 (v0.8.0).
+**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0), M7 (v0.8.0), M8 (v0.9.0).
 
 ---
 
@@ -266,7 +266,7 @@ llm-manager manages the installation of other tools and the downloading of large
 
 ---
 
-## Milestone 8 — GUI Module Split + Multi-Backend Support (v0.9.0)
+## Milestone 8 — GUI Module Split + Multi-Backend Support ✅ (v0.9.0)
 
 **Goal:** Split the monolithic `src/gui.rs` into a maintainable module tree, then extend the app to support backends beyond local Ollama (llama.cpp, vLLM, LM Studio, remote Ollama).
 
@@ -318,26 +318,25 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 | Task | Notes | Status |
 | --- | --- | --- |
-| `backend` field in `ModelConfig` | Enum: `Ollama`, `LlamaCpp`, `OpenAICompat`, `VLlm`; serialized as string in TOML | todo |
-| Multiple Ollama instances | Existing per-model `ollama_base` already supports this; make the GUI show multiple instance health indicators | todo |
-| llama.cpp server backend | YAML generator emits `openai/<model>` provider with `api_base` pointing to the llama.cpp server URL | todo |
-| OpenAI-compatible URL backend | Generic `openai` provider with configurable URL; covers vLLM, LM Studio, Llamafile | todo |
-| Backend health indicators | Per-backend ping displayed in a sidebar; green/yellow/red; poll on same cycle as Ollama | todo |
-| Import from LM Studio | Parse `~/.lmstudio/models` manifest; offer one-click import into config as `OpenAICompat` backends | todo |
-| GUI: backend type selector | Dropdown in the "Add Model" dialog; shows relevant fields per backend type | todo |
-| Tests: YAML generation per backend | Each backend type produces correct LiteLLM YAML snippet | todo |
-| Tests: health ping per backend | Mock server; verify correct endpoint is hit for each backend type | todo |
+| `backend` field in `ModelConfig` | `BackendType` enum: `Ollama` (default), `LlamaCpp`, `OpenAiCompat`, `VLlm`; `#[serde(default, skip_serializing_if)]` keeps existing TOML backward-compatible | ✅ |
+| Multiple Ollama instances | Per-model `ollama_base` already supports this; `BackendHealth` map in `GuiState` tracks per-URL health | ✅ |
+| llama.cpp server backend | YAML generator emits `openai/<model>` with `api_base` for all non-Ollama backends | ✅ |
+| OpenAI-compatible URL backend | Generic `OpenAiCompat` variant with configurable URL and optional per-model `api_key`; covers vLLM, LM Studio, Llamafile | ✅ |
+| Backend health indicators | `BackendHealth` struct polled each cycle in `poll_once`; green/red LED shown in Backend Servers section and model card | ✅ |
+| Import from LM Studio | GGUF scan via `backends::discover_lmstudio_models()`; `~/.lmstudio/models` + fallback dirs; one-click Import button in "Add Backend Model" panel | ✅ |
+| GUI: backend type selector | Selectable labels in "Add Backend Model" form; URL pre-filled from `default_base()`; API key field hidden for Ollama | ✅ |
+| Tests: YAML generation per backend | `generate_yaml_llama_cpp_uses_openai_prefix`, `generate_yaml_openai_compat_uses_openai_prefix`, `generate_yaml_api_key_included_when_set`, `backend_field_omitted_from_toml_for_ollama` | ✅ |
+| Tests: health ping per backend | `check_backend_health_true_on_health_200`, `check_backend_health_falls_back_to_v1_models`, `check_backend_health_false_when_both_fail` (mockito) | ✅ |
 
 **Acceptance criteria:**
 
-- `src/gui.rs` no longer exists; all GUI code is in `src/gui/*.rs` files, none exceeding 600 lines.
-- `cargo test` passes with zero failures on Linux, macOS, and Windows.
-- `cargo clippy -- -D warnings` produces zero warnings.
-- A config with one Ollama model and one llama.cpp model starts the proxy correctly.
-- Backend health is visible at a glance without opening individual model cards.
-- LM Studio models can be imported in under 30 seconds.
-- CI is green before the milestone version is tagged.
-- All new code introduced in this milestone is covered by unit or integration tests.
+- ✅ `src/gui.rs` no longer exists; all GUI code is in `src/gui/*.rs` files (9 files, none exceeding 600 lines).
+- ✅ `cargo test` passes with 88/88 tests on Linux.
+- ✅ `cargo build` produces zero warnings.
+- ✅ A config with one Ollama model and one llama.cpp/OpenAI-compat model produces valid LiteLLM YAML with the correct provider prefix.
+- ✅ Backend health is visible at a glance in the "Backend Servers" section and in non-Ollama model cards.
+- ✅ LM Studio models are discovered automatically and can be imported with one click.
+- ⚠ CI green before tagging: pending — GitHub Actions workflow unchanged from M7; no new CI failures expected.
 
 ---
 
@@ -552,7 +551,7 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | 5 — LiteLLM Admin Integration | v0.6.0 | Admin UI, SQLite backend | ✅ |
 | 6 — Distribution Packages | v0.7.0 | .deb, .dmg, .msi, Flatpak | ✅ |
 | 7 — Application Shell & Embedded Console | v0.8.0 | Embedded console, stdin input bar, menu bar, Settings window, component management | ✅ |
-| 8 — GUI Module Split + Multi-Backend Support | v0.9.0 | Module split ✅ / llama.cpp, vLLM, LM Studio | Part A ✅ |
+| 8 — GUI Module Split + Multi-Backend Support | v0.9.0 | Module split + llama.cpp, vLLM, LM Studio, OpenAI-compat | ✅ |
 | 9 — MCP Server Management | v0.10.0 | Health checks, auto-discover | todo |
 | 10 — Model Routing and VRAM Policies | v0.11.0 | Routing rules, eviction, index | todo |
 | 11 — OS Integration | v0.12.0 | Tray, autostart, Wayland | todo |

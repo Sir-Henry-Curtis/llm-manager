@@ -3,13 +3,13 @@
 //! threads and communicate with the GUI via `Arc<Mutex<GuiState>>`.
 
 use crate::config::data_dir;
-use crate::{gpu, health, ollama, process::process_alive, setup, stats};
+use crate::{backends, gpu, health, ollama, process::process_alive, setup, stats};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use super::{GuiState, HfResultEntry, ModelStatus, PullRequest, SearchResultEntry, OLLAMA_DEFAULT_BASE};
+use super::{BackendHealth, GuiState, HfResultEntry, ModelStatus, PullRequest, SearchResultEntry, OLLAMA_DEFAULT_BASE};
 
 // ---------------------------------------------------------------------------
 // Ollama registry tag fetch helpers
@@ -464,7 +464,16 @@ fn poll_once(
     // Models that have a digest but haven't had an update check started yet.
     let mut update_check_needed: Vec<(String, String, String)> = Vec::new();
 
+    // Collect unique non-Ollama backend URLs to health-check after releasing the lock.
+    let mut non_ollama_bases: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     for m in s.models.iter_mut() {
+        // Non-Ollama models: status is managed by the backend health check; skip Ollama polling.
+        if !m.backend.is_ollama() {
+            non_ollama_bases.insert(m.ollama_base.clone());
+            continue;
+        }
+
         if matches!(m.status, ModelStatus::Pulling { .. } | ModelStatus::Deleting) {
             continue;
         }
@@ -488,7 +497,7 @@ fn poll_once(
             m.status = ModelStatus::Unknown;
         }
 
-        // Queue an update check for downloaded models that haven't been checked yet.
+        // Queue an update check for downloaded Ollama models that haven't been checked yet.
         if !m.update_check_started
             && !m.digest.is_empty()
             && !m.ollama_model.starts_with("hf.co/")
@@ -502,6 +511,15 @@ fn poll_once(
         }
     }
     drop(s);
+
+    // ── Non-Ollama backend health checks ──────────────────────────────────
+    // Each unique non-Ollama base URL is pinged synchronously (3 s timeout).
+    // Results are written into GuiState.backend_health.
+    for base_url in non_ollama_bases {
+        let online = backends::check_backend_health(&base_url);
+        let health = BackendHealth { online, latency_ms: None };
+        state.lock().unwrap().backend_health.insert(base_url, health);
+    }
 
     // Spawn one lightweight thread per model that needs an update check.
     for (name, ollama_model, local_digest) in update_check_needed {
@@ -527,4 +545,21 @@ fn poll_once(
     }
 
     ctx.request_repaint();
+}
+
+// ---------------------------------------------------------------------------
+// LM Studio model scan
+// ---------------------------------------------------------------------------
+
+/// Scan for LM Studio GGUF models on disk in a background thread.
+/// Results are written into `GuiState.lmstudio_models` once complete.
+pub(super) fn start_lmstudio_scan(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let models = backends::discover_lmstudio_models();
+        let mut s = state.lock().unwrap();
+        s.lmstudio_models = models;
+        s.lmstudio_scan_done = true;
+        drop(s);
+        ctx.request_repaint();
+    });
 }

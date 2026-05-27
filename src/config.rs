@@ -19,6 +19,73 @@ pub struct AppConfig {
 }
 
 // ---------------------------------------------------------------------------
+// Backend type
+// ---------------------------------------------------------------------------
+
+/// Routing backend for a configured model.
+///
+/// Controls which LiteLLM provider prefix is used in the generated YAML and
+/// which health-check endpoint is polled for each server.  Defaults to
+/// `Ollama` so that all existing `config.toml` files continue to work without
+/// any migration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendType {
+    /// Local or remote Ollama server — uses `ollama/<tag>` provider prefix.
+    #[default]
+    Ollama,
+    /// llama.cpp HTTP server (`llama-server`) — uses `openai/<name>` prefix.
+    LlamaCpp,
+    /// Generic OpenAI-compatible server: LM Studio, Llamafile, text-generation-webui.
+    OpenAiCompat,
+    /// vLLM serving engine — uses `openai/<name>` prefix (listed separately for display clarity).
+    VLlm,
+}
+
+impl BackendType {
+    /// Human-readable label shown in the GUI dropdown.
+    pub fn label(&self) -> &'static str {
+        match self {
+            BackendType::Ollama => "Ollama",
+            BackendType::LlamaCpp => "llama.cpp",
+            BackendType::OpenAiCompat => "OpenAI-compatible",
+            BackendType::VLlm => "vLLM",
+        }
+    }
+
+    /// Default server base URL for each backend type.
+    pub fn default_base(&self) -> String {
+        match self {
+            BackendType::Ollama => "http://localhost:11434".into(),
+            BackendType::LlamaCpp => "http://localhost:8080".into(),
+            BackendType::OpenAiCompat => "http://localhost:1234/v1".into(),
+            BackendType::VLlm => "http://localhost:8000".into(),
+        }
+    }
+
+    /// Returns `true` for the Ollama backend (Ollama-specific APIs available).
+    pub fn is_ollama(&self) -> bool {
+        matches!(self, BackendType::Ollama)
+    }
+
+    /// All variants in display order for GUI iteration.
+    pub fn all() -> &'static [BackendType] {
+        &[
+            BackendType::Ollama,
+            BackendType::LlamaCpp,
+            BackendType::OpenAiCompat,
+            BackendType::VLlm,
+        ]
+    }
+}
+
+// Used by serde's `skip_serializing_if` to omit the `backend` field from
+// TOML when the value is the default (`Ollama`), preserving backward compat.
+fn is_ollama_backend(b: &BackendType) -> bool {
+    *b == BackendType::Ollama
+}
+
+// ---------------------------------------------------------------------------
 // MCP server config
 // ---------------------------------------------------------------------------
 
@@ -92,21 +159,33 @@ pub fn effective_db_url(cfg: &ServerConfig) -> Option<String> {
     cfg.database_url.clone()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModelConfig {
-    /// Display name used as the model identifier in API calls
+    /// Display name used as the model identifier in API calls.
     pub name: String,
-    /// Ollama model tag, e.g. "qwen3-coder:30b"
+    /// For Ollama: model tag, e.g. `"qwen3-coder:30b"`.
+    /// For other backends: the model name as the server knows it.
     pub ollama_model: String,
-    /// Ollama API base, defaults to http://localhost:11434
+    /// Server base URL.
+    /// For Ollama: `"http://localhost:11434"`.
+    /// For non-Ollama backends: the server's API base (e.g. `"http://localhost:8080"`).
     #[serde(default = "default_ollama_base")]
     pub ollama_base: String,
-    /// Optional human-readable description
+    /// Optional human-readable description.
     #[serde(default)]
     pub description: String,
-    /// Approximate download size shown next to the Download button, e.g. "19 GB"
+    /// Approximate download size shown next to the Download button, e.g. `"19 GB"`.
+    /// Empty for non-Ollama backends (nothing to download through llm-manager).
     #[serde(default)]
     pub size_hint: String,
+    /// Routing backend.  Defaults to `Ollama`; omitted from TOML for Ollama
+    /// models so that existing configs load without modification.
+    #[serde(default, skip_serializing_if = "is_ollama_backend")]
+    pub backend: BackendType,
+    /// Optional per-model API key sent to the backend in `litellm_params`.
+    /// Leave `None` for Ollama (the app-level `master_key` is used instead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
 }
 
 fn default_ollama_base() -> String {
@@ -125,6 +204,7 @@ impl AppConfig {
                     ollama_base: default_ollama_base(),
                     description: "Primary Rust coding assistant".into(),
                     size_hint: "19 GB".into(),
+                    ..Default::default()
                 },
                 ModelConfig {
                     name: "devstral".into(),
@@ -132,6 +212,7 @@ impl AppConfig {
                     ollama_base: default_ollama_base(),
                     description: "Autonomous repo engineering agent".into(),
                     size_hint: "14 GB".into(),
+                    ..Default::default()
                 },
                 ModelConfig {
                     name: "deepseek-r1".into(),
@@ -139,6 +220,7 @@ impl AppConfig {
                     ollama_base: default_ollama_base(),
                     description: "Heavy debugging and reasoning specialist".into(),
                     size_hint: "20 GB".into(),
+                    ..Default::default()
                 },
                 ModelConfig {
                     name: "phi4-mini".into(),
@@ -146,6 +228,7 @@ impl AppConfig {
                     ollama_base: default_ollama_base(),
                     description: "Lightweight fallback for low-resource tasks".into(),
                     size_hint: "2.5 GB".into(),
+                    ..Default::default()
                 },
             ],
         }
@@ -199,12 +282,23 @@ pub fn generate_litellm_yaml(cfg: &AppConfig) -> Result<String> {
         .models
         .iter()
         .map(|m| {
+            // LiteLLM provider prefix depends on the backend type.
+            let model_str = match m.backend {
+                BackendType::Ollama => format!("ollama/{}", m.ollama_model),
+                BackendType::LlamaCpp
+                | BackendType::OpenAiCompat
+                | BackendType::VLlm => format!("openai/{}", m.ollama_model),
+            };
+            let mut params = serde_json::json!({
+                "model": model_str,
+                "api_base": m.ollama_base,
+            });
+            if let Some(key) = &m.api_key {
+                params["api_key"] = serde_json::Value::String(key.clone());
+            }
             serde_yaml::to_value(serde_json::json!({
                 "model_name": m.name,
-                "litellm_params": {
-                    "model": format!("ollama/{}", m.ollama_model),
-                    "api_base": m.ollama_base,
-                }
+                "litellm_params": params,
             }))
             .unwrap()
         })
@@ -436,5 +530,85 @@ mod tests {
         let yaml = generate_litellm_yaml(&cfg).unwrap();
         assert!(yaml.contains("database_url"));
         assert!(yaml.contains("postgresql://"));
+    }
+
+    #[test]
+    fn generate_yaml_llama_cpp_uses_openai_prefix() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.models.clear();
+        cfg.models.push(ModelConfig {
+            name: "my-llama".into(),
+            ollama_model: "llama3-8b-instruct".into(),
+            ollama_base: "http://localhost:8080".into(),
+            description: String::new(),
+            size_hint: String::new(),
+            backend: BackendType::LlamaCpp,
+            api_key: None,
+        });
+
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(yaml.contains("openai/llama3-8b-instruct"), "llama.cpp must use openai/ prefix");
+        assert!(!yaml.contains("ollama/"), "llama.cpp must not use ollama/ prefix");
+        assert!(yaml.contains("http://localhost:8080"));
+    }
+
+    #[test]
+    fn generate_yaml_openai_compat_uses_openai_prefix() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.models.clear();
+        cfg.models.push(ModelConfig {
+            name: "lmstudio-model".into(),
+            ollama_model: "qwen2.5-coder-7b".into(),
+            ollama_base: "http://localhost:1234/v1".into(),
+            description: String::new(),
+            size_hint: String::new(),
+            backend: BackendType::OpenAiCompat,
+            api_key: None,
+        });
+
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(yaml.contains("openai/qwen2.5-coder-7b"));
+        assert!(!yaml.contains("ollama/"));
+        assert!(yaml.contains("http://localhost:1234/v1"));
+    }
+
+    #[test]
+    fn generate_yaml_api_key_included_when_set() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.models.clear();
+        cfg.models.push(ModelConfig {
+            name: "vllm-model".into(),
+            ollama_model: "mistral-7b".into(),
+            ollama_base: "http://localhost:8000".into(),
+            description: String::new(),
+            size_hint: String::new(),
+            backend: BackendType::VLlm,
+            api_key: Some("sk-my-vllm-key".into()),
+        });
+
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(yaml.contains("sk-my-vllm-key"), "per-model api_key must appear in YAML");
+    }
+
+    #[test]
+    fn backend_field_omitted_from_toml_for_ollama() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let cfg = AppConfig::default_with_models(); // all Ollama
+        cfg.save(&path).unwrap();
+
+        let toml_text = std::fs::read_to_string(&path).unwrap();
+        // The `backend` key must NOT appear for default Ollama models.
+        assert!(
+            !toml_text.contains("backend"),
+            "backend field must be omitted from TOML for Ollama models"
+        );
+
+        // Round-trip: loaded config must still behave as Ollama.
+        let loaded = AppConfig::load(&path).unwrap();
+        for m in &loaded.models {
+            assert_eq!(m.backend, BackendType::Ollama);
+        }
     }
 }

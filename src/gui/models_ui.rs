@@ -402,35 +402,66 @@ impl LLMManagerApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     match &model.status {
                         ModelStatus::Available => {
-                            if ui.small_button("Re-download").clicked() {
-                                self.do_pull(ctx.clone(), model);
-                            }
-                            if ui.small_button("Delete").clicked() {
-                                self.do_delete(ctx.clone(), model);
-                            }
-                            if loaded_vram_mb.is_some()
-                                && ui.small_button("Unload").clicked()
-                            {
-                                self.state.lock().unwrap().pending_unload =
-                                    Some(model.ollama_model.clone());
-                            }
-                            if model.size_bytes > 0 {
+                            if model.backend.is_ollama() {
+                                // Ollama-specific actions
+                                if ui.small_button("Re-download").clicked() {
+                                    self.do_pull(ctx.clone(), model);
+                                }
+                                if ui.small_button("Delete").clicked() {
+                                    self.do_delete(ctx.clone(), model);
+                                }
+                                if loaded_vram_mb.is_some()
+                                    && ui.small_button("Unload").clicked()
+                                {
+                                    self.state.lock().unwrap().pending_unload =
+                                        Some(model.ollama_model.clone());
+                                }
+                                if model.size_bytes > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.1} GB",
+                                            model.size_bytes as f64 / 1_073_741_824.0
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                }
+                                // Update-available badge
+                                if model.update_available == Some(true)
+                                    && ui.small_button("↑ Update").on_hover_text("A newer version is available in the registry").clicked() {
+                                    self.do_pull(ctx.clone(), model);
+                                }
+                            } else {
+                                // Non-Ollama backend: show backend type + server URL
+                                let health_ok = self
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .backend_health
+                                    .get(&model.ollama_base)
+                                    .map(|h| h.online)
+                                    .unwrap_or(false);
+                                if health_ok {
+                                    super::led(ui, Color32::GREEN);
+                                } else {
+                                    super::led_off(ui, Color32::LIGHT_RED);
+                                }
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{:.1} GB",
-                                        model.size_bytes as f64 / 1_073_741_824.0
-                                    ))
-                                    .small()
-                                    .weak(),
+                                    RichText::new(model.backend.label())
+                                        .small()
+                                        .color(Color32::from_rgb(140, 140, 160)),
                                 );
                             }
-                            // Update-available badge
-                            if model.update_available == Some(true)
-                                && ui.small_button("↑ Update").on_hover_text("A newer version is available in the registry").clicked() {
-                                self.do_pull(ctx.clone(), model);
+
+                            // Remove button (available for all backend types)
+                            if ui.small_button("Remove").clicked() {
+                                self.state.lock().unwrap().pending_remove =
+                                    Some(model.name.clone());
                             }
                             ui.label(RichText::new("Available").small().color(Color32::GREEN));
-                            super::led(ui, Color32::GREEN);
+                            if model.backend.is_ollama() {
+                                super::led(ui, Color32::GREEN);
+                            }
                         }
                         ModelStatus::Deleting => {
                             ui.add(egui::Spinner::new().size(14.0));
