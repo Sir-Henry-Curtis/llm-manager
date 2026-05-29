@@ -150,6 +150,91 @@ impl LLMManagerApp {
         self.draw_search_section(ui, ctx, &gpu_info);
     }
 
+    /// Flat model browser for the right-side panel.
+    /// Order: installed → preconfigured → popular Ollama → HuggingFace → search.
+    pub(super) fn draw_models_panel(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (ollama_online, models, ollama_loaded, gpu_info) = {
+            let s = self.state.lock().unwrap();
+            (
+                s.ollama_online,
+                s.models.clone(),
+                s.ollama_loaded.clone(),
+                s.gpu_info.clone(),
+            )
+        };
+
+        let installed: Vec<&ModelUiState> = models
+            .iter()
+            .filter(|m| matches!(m.status, ModelStatus::Available))
+            .collect();
+        let configured: Vec<&ModelUiState> = models
+            .iter()
+            .filter(|m| !matches!(m.status, ModelStatus::Available))
+            .collect();
+
+        // ── Section: Installed ────────────────────────────────────────────────
+        section_label(ui, "Installed");
+        if installed.is_empty() {
+            ui.label(RichText::new("No downloaded models.").small().weak());
+        } else {
+            for model in &installed {
+                let loaded_vram_mb = ollama_loaded
+                    .iter()
+                    .find(|l| ollama::tag_matches(&l.name, &model.ollama_model))
+                    .map(|l| l.size_vram_mb);
+                self.draw_model_card(ui, ctx, model, ollama_online, &gpu_info, loaded_vram_mb);
+                ui.add_space(6.0);
+            }
+        }
+
+        ui.add_space(4.0);
+
+        // ── Section: Configured (not yet installed) ───────────────────────────
+        section_label(ui, "Configured");
+        if configured.is_empty() {
+            ui.label(
+                RichText::new(if models.is_empty() {
+                    "No models configured."
+                } else {
+                    "All configured models are installed."
+                })
+                .small()
+                .weak(),
+            );
+        } else {
+            for model in &configured {
+                let loaded_vram_mb = if matches!(model.status, ModelStatus::Deleting) {
+                    None
+                } else {
+                    ollama_loaded
+                        .iter()
+                        .find(|l| ollama::tag_matches(&l.name, &model.ollama_model))
+                        .map(|l| l.size_vram_mb)
+                };
+                self.draw_model_card(ui, ctx, model, ollama_online, &gpu_info, loaded_vram_mb);
+                ui.add_space(6.0);
+            }
+        }
+
+        ui.add_space(4.0);
+
+        // ── Section: Popular Ollama ───────────────────────────────────────────
+        section_label(ui, "Popular on Ollama");
+        self.draw_popular_section(ui, &gpu_info);
+
+        ui.add_space(4.0);
+
+        // ── Section: HuggingFace GGUF ─────────────────────────────────────────
+        section_label(ui, "HuggingFace GGUF");
+        self.draw_hf_flat(ui, &gpu_info);
+
+        ui.add_space(4.0);
+
+        // ── Section: Search ───────────────────────────────────────────────────
+        section_label(ui, "Search");
+        self.draw_search_section(ui, ctx, &gpu_info);
+    }
+
     fn draw_search_section(
         &self,
         ui: &mut egui::Ui,
@@ -877,6 +962,51 @@ impl LLMManagerApp {
         }); // group + push_id
     }
 
+    /// HuggingFace popular GGUF section without a collapsing header wrapper.
+    fn draw_hf_flat(&self, ui: &mut egui::Ui, gpu_info: &Option<gpu::GpuInfo>) {
+        let gpu_total_mb = gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(u64::MAX);
+        let (popular, popular_loaded) = {
+            let s = self.state.lock().unwrap();
+            (s.hf_popular.clone(), s.hf_popular_loaded)
+        };
+
+        if popular.is_empty() && !popular_loaded {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label(RichText::new("Loading…").small().weak());
+            });
+            return;
+        }
+
+        let fitting: Vec<&HfResultEntry> = popular
+            .iter()
+            .filter(|e| {
+                let prefix = format!("hf.co/{}", e.model.model_id);
+                if self.config.models.iter().any(|m| m.ollama_model.starts_with(&prefix)) {
+                    return false;
+                }
+                match &e.files {
+                    Some(files) if !files.is_empty() => files
+                        .iter()
+                        .any(|f| (f.size_gb() * 1024.0) as u64 <= gpu_total_mb),
+                    Some(_) => false,
+                    None => true,
+                }
+            })
+            .take(8)
+            .collect();
+
+        if fitting.is_empty() {
+            ui.label(RichText::new("No GGUF models fit your GPU.").small().weak());
+            return;
+        }
+
+        for entry in fitting {
+            self.draw_hf_card(ui, entry, gpu_info);
+            ui.add_space(4.0);
+        }
+    }
+
     fn draw_hf_section(&self, ui: &mut egui::Ui, gpu_info: &Option<gpu::GpuInfo>) {
         let gpu_total_mb = gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(u64::MAX);
 
@@ -1159,6 +1289,27 @@ impl LLMManagerApp {
             }
         });
     }
+}
+
+/// Draw a labelled horizontal rule that separates sections in the models panel.
+fn section_label(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(title)
+                .small()
+                .strong()
+                .color(egui::Color32::from_gray(160)),
+        );
+        let rect = ui.available_rect_before_wrap();
+        let y = rect.center().y;
+        ui.painter().hline(
+            rect.x_range(),
+            y,
+            egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
+        );
+    });
+    ui.add_space(6.0);
 }
 
 fn model_source_label(model: &ModelUiState) -> String {

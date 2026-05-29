@@ -328,6 +328,8 @@ pub struct LLMManagerApp {
     // so egui never auto-sizes it.  A drag strip drawn at the top of the panel
     // content acts as the resize handle and updates this field directly.
     pub(super) console_panel_height: f32,
+    // Right-side models panel width — same ownership pattern as console height.
+    pub(super) models_panel_width: f32,
     // Console smart-scroll state
     pub(super) console_at_bottom: bool,
     pub(super) console_prev_line_count: usize,
@@ -387,6 +389,7 @@ impl LLMManagerApp {
             log_model_filter: String::new(),
             console_input: String::new(),
             console_panel_height: 200.0,
+            models_panel_width: 360.0,
             console_at_bottom: true,
             console_prev_line_count: 0,
             console_unread_count: 0,
@@ -575,6 +578,45 @@ impl eframe::App for LLMManagerApp {
                 self.draw_console_panel(ui, ctx);
             });
 
+        // ── Right panel: model browser ────────────────────────────────────────
+        // Width is pinned via min==max; the left-edge drag strip resizes it.
+        let panel_w = self.models_panel_width.clamp(260.0, screen_h * 1.5);
+        self.models_panel_width = panel_w;
+
+        egui::SidePanel::right("models_panel")
+            .min_width(panel_w)
+            .max_width(panel_w)
+            .show(ctx, |ui| {
+                // ── Drag strip (left edge) ────────────────────────────────
+                let strip_rect = egui::Rect::from_min_size(
+                    ui.min_rect().min,
+                    egui::vec2(5.0, ui.available_height()),
+                );
+                let drag = ui.allocate_rect(strip_rect, egui::Sense::drag());
+                if drag.hovered() || drag.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+                }
+                if drag.dragged() {
+                    self.models_panel_width =
+                        (self.models_panel_width - drag.drag_delta().x)
+                            .clamp(260.0, screen_h * 1.5);
+                    ctx.request_repaint();
+                }
+                ui.painter().vline(
+                    strip_rect.center().x,
+                    strip_rect.y_range(),
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+                );
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        self.draw_models_panel(ui, ctx);
+                        ui.add_space(8.0);
+                    });
+            });
+
         // ── Central panel ────────────────────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical()
@@ -584,8 +626,6 @@ impl eframe::App for LLMManagerApp {
                     self.draw_ollama_error_banner(ui);
                     self.draw_repair_banner(ui, ctx);
                     self.draw_proxy_controls(ui, ctx);
-                    ui.add_space(8.0);
-                    self.draw_models_section(ui, ctx);
                     ui.add_space(8.0);
                     self.draw_mcp_section(ui);
                     ui.add_space(8.0);
