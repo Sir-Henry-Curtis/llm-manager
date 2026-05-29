@@ -51,6 +51,32 @@ impl LLMManagerApp {
 
         ui.add_space(4.0);
 
+        // ── VRAM pressure banner ──────────────────────────────────────────────
+        if let Some(ref gpu) = gpu_info {
+            let total_estimated_mb: u64 = models
+                .iter()
+                .filter(|m| m.backend.is_ollama())
+                .filter_map(|m| {
+                    let tag = m.ollama_model.split(':').nth(1).unwrap_or("latest");
+                    ollama::estimate_vram_gb(tag).map(|gb| (gb * 1024.0) as u64)
+                })
+                .sum();
+            if total_estimated_mb > gpu.total_mb {
+                let total_gb = total_estimated_mb as f32 / 1024.0;
+                let gpu_gb = gpu.total_mb as f32 / 1024.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ Configured models (~{total_gb:.0} GB) exceed GPU VRAM ({gpu_gb:.0} GB) — only one model will fit in VRAM at a time."
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(220, 180, 60)),
+                    );
+                });
+                ui.add_space(4.0);
+            }
+        }
+
         // ── Section: Configured (not yet installed) ───────────────────────────
         section_label(ui, "Configured");
         if configured.is_empty() {

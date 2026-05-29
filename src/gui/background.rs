@@ -251,6 +251,31 @@ pub(crate) fn start_pull_thread(state: Arc<Mutex<GuiState>>, ctx: egui::Context,
 
     let cancel_thread = Arc::clone(&cancel);
     thread::spawn(move || {
+        // ── VRAM eviction ────────────────────────────────────────────────────
+        // If the model we are about to pull won't fit alongside what is
+        // already loaded, send keep_alive=0 to the LRU loaded model so
+        // Ollama unloads it before we start downloading.
+        {
+            let (gpu_info, loaded) = {
+                let s = state.lock().unwrap();
+                (s.gpu_info.clone(), s.ollama_loaded.clone())
+            };
+            if let (Some(gpu), Some(required_gb)) = (
+                &gpu_info,
+                ollama::estimate_vram_gb(
+                    req.ollama_tag.split(':').nth(1).unwrap_or("latest"),
+                ),
+            ) {
+                let required_mb = (required_gb * 1024.0) as u64;
+                if required_mb > gpu.free_mb && !loaded.is_empty() {
+                    // Evict the smallest loaded model to free the most proportional VRAM.
+                    if let Some(lru) = loaded.iter().min_by_key(|m| m.size_vram_mb) {
+                        let _ = ollama::unload_model(&req.ollama_base, &lru.name);
+                    }
+                }
+            }
+        }
+
         let name_cb = req.model_name.clone();
         let state_cb = Arc::clone(&state);
         let ctx_cb = ctx.clone();

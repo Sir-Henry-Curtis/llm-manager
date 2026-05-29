@@ -194,6 +194,11 @@ pub struct ModelConfig {
     /// Set automatically after a split GGUF download completes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_path: Option<std::path::PathBuf>,
+    /// Additional API model names that route to this model.
+    /// Each alias creates an extra `model_list` entry in the LiteLLM YAML
+    /// so callers can reference the model by any of its names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 fn default_ollama_base() -> String {
@@ -293,7 +298,7 @@ pub fn generate_litellm_yaml(cfg: &AppConfig) -> Result<String> {
     let model_list: Vec<Value> = cfg
         .models
         .iter()
-        .map(|m| {
+        .flat_map(|m| {
             // LiteLLM provider prefix depends on the backend type.
             let model_str = match m.backend {
                 BackendType::Ollama => format!("ollama/{}", m.ollama_model),
@@ -308,11 +313,25 @@ pub fn generate_litellm_yaml(cfg: &AppConfig) -> Result<String> {
             if let Some(key) = &m.api_key {
                 params["api_key"] = serde_json::Value::String(key.clone());
             }
-            serde_yaml::to_value(serde_json::json!({
+            // Primary entry
+            let primary = serde_yaml::to_value(serde_json::json!({
                 "model_name": m.name,
-                "litellm_params": params,
+                "litellm_params": params.clone(),
             }))
-            .unwrap()
+            .unwrap();
+            // One extra entry per alias — same litellm_params, different model_name.
+            let aliases: Vec<Value> = m
+                .aliases
+                .iter()
+                .map(|alias| {
+                    serde_yaml::to_value(serde_json::json!({
+                        "model_name": alias,
+                        "litellm_params": params.clone(),
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            std::iter::once(primary).chain(aliases)
         })
         .collect();
 
@@ -586,6 +605,7 @@ mod tests {
             backend: BackendType::LlamaCpp,
             api_key: None,
             model_path: None,
+            aliases: vec![],
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -613,6 +633,7 @@ mod tests {
             backend: BackendType::OpenAiCompat,
             api_key: None,
             model_path: None,
+            aliases: vec![],
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -634,6 +655,7 @@ mod tests {
             backend: BackendType::VLlm,
             api_key: Some("sk-my-vllm-key".into()),
             model_path: None,
+            aliases: vec![],
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -641,6 +663,26 @@ mod tests {
             yaml.contains("sk-my-vllm-key"),
             "per-model api_key must appear in YAML"
         );
+    }
+
+    #[test]
+    fn generate_yaml_aliases_produce_extra_model_list_entries() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.models.clear();
+        cfg.models.push(ModelConfig {
+            name: "qwen3".into(),
+            ollama_model: "qwen3:30b".into(),
+            ollama_base: "http://localhost:11434".into(),
+            aliases: vec!["gpt-4".into(), "claude-3".into()],
+            ..Default::default()
+        });
+
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(yaml.contains("model_name: qwen3"), "primary entry missing");
+        assert!(yaml.contains("model_name: gpt-4"), "alias gpt-4 missing");
+        assert!(yaml.contains("model_name: claude-3"), "alias claude-3 missing");
+        // All three entries should point to the same model string.
+        assert_eq!(yaml.matches("ollama/qwen3:30b").count(), 3);
     }
 
     #[test]

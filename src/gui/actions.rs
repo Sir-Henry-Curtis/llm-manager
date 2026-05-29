@@ -391,6 +391,7 @@ impl LLMManagerApp {
             backend: backend.clone(),
             api_key: api_key.clone(),
             model_path: None,
+            aliases: vec![],
         });
         if let Err(e) = self.config.save(&config_path()) {
             self.state

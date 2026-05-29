@@ -46,36 +46,52 @@ pub struct RegistryModel {
     pub description: String,
 }
 
-/// Search the Ollama library by scraping `https://ollama.com/search?q=<query>`.
-/// Returns all model families whose names contain the query keyword.
+/// Search the Ollama library using the JSON search API.
+/// Falls back to treating the query as an exact model name if the API returns nothing.
 pub fn search_registry(query: &str) -> Result<Vec<RegistryModel>> {
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
-    let html = client(10)
-        .get("https://ollama.com/search")
-        .query(&[("q", query.trim())])
+    search_registry_at("https://ollama.com", query)
+}
+
+fn search_registry_at(base: &str, query: &str) -> Result<Vec<RegistryModel>> {
+    let json: serde_json::Value = client(10)
+        .get(format!("{}/api/search", base))
+        .query(&[("q", query.trim()), ("p", "1")])
         .send()?
-        .text()?;
+        .json()?;
+
+    let arr = json
+        .get("models")
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
 
     let mut seen = std::collections::HashSet::new();
-    let mut results = Vec::new();
-
-    // Library search page links look like: href="/library/llama3.2"
-    for chunk in html.split("href=\"/library/").skip(1) {
-        if let Some(end) = chunk.find('"') {
-            let name = chunk[..end].trim().to_string();
-            // Ignore anything with a sub-path (e.g. /library/model/tags)
-            if !name.is_empty() && !name.contains('/') && seen.insert(name.clone()) {
-                results.push(RegistryModel {
-                    name,
-                    description: String::new(),
-                });
+    let mut results: Vec<RegistryModel> = arr
+        .into_iter()
+        .filter_map(|v| {
+            let full_name = v.get("name")?.as_str()?.to_string();
+            // Entries are "family:tag" — extract just the family name.
+            let family = full_name
+                .split(':')
+                .next()
+                .unwrap_or(&full_name)
+                .to_string();
+            let description = v
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_string();
+            if family.is_empty() || !seen.insert(family.clone()) {
+                return None;
             }
-        }
-    }
+            Some(RegistryModel { name: family, description })
+        })
+        .collect();
 
-    // Fallback: if the page returned nothing treat the query as an exact name
+    // Fallback: treat the query as an exact name when the API returns nothing.
     if results.is_empty() {
         results.push(RegistryModel {
             name: query.trim().to_string(),
@@ -110,16 +126,57 @@ fn check_registry_at(registry_base: &str, model_name: &str) -> Option<bool> {
     }
 }
 
-/// Fetch trending models from ollama.com/api/tags, deduplicate by family name,
-/// and return those where at least one variant's estimated VRAM fits `gpu_total_mb`.
+/// Fetch trending Ollama models, deduplicate by family name, and apply a
+/// GPU VRAM filter.  Results are cached in `{data_dir}/model_index.json`
+/// for up to 24 hours so the popular panel works offline.
 /// Pass `gpu_total_mb = 0` to skip VRAM filtering.
 pub fn list_popular_families(gpu_total_mb: u64) -> Result<Vec<RegistryModel>> {
+    list_popular_families_at("https://ollama.com", gpu_total_mb)
+}
+
+fn list_popular_families_at(base: &str, gpu_total_mb: u64) -> Result<Vec<RegistryModel>> {
+    // Try network; on failure fall back to disk cache.
+    let raw = fetch_popular_raw(base).or_else(|_| load_popular_cache())?;
+    Ok(filter_popular_results(raw, gpu_total_mb))
+}
+
+/// Cache path for the raw popular-models JSON.
+fn popular_cache_path() -> PathBuf {
+    crate::config::data_dir().join("model_index.json")
+}
+
+/// Fetch fresh JSON from the API and update the on-disk cache.
+fn fetch_popular_raw(base: &str) -> Result<serde_json::Value> {
     let json: serde_json::Value = client(10)
-        .get("https://ollama.com/api/tags")
+        .get(format!("{}/api/tags", base))
         .query(&[("p", "1")])
         .send()?
         .json()?;
+    // Persist for offline use (best-effort; ignore write errors).
+    if let Ok(text) = serde_json::to_string(&json) {
+        let _ = std::fs::write(popular_cache_path(), text);
+    }
+    Ok(json)
+}
 
+/// Load the cached JSON if it exists and was written within the last 24 hours.
+fn load_popular_cache() -> Result<serde_json::Value> {
+    let path = popular_cache_path();
+    let metadata = std::fs::metadata(&path)?;
+    let age = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .unwrap_or(std::time::Duration::MAX);
+    anyhow::ensure!(
+        age < std::time::Duration::from_secs(86_400),
+        "model index cache is stale"
+    );
+    let text = std::fs::read_to_string(&path)?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn filter_popular_results(json: serde_json::Value, gpu_total_mb: u64) -> Vec<RegistryModel> {
     let arr = json
         .get("models")
         .and_then(|m| m.as_array())
@@ -134,8 +191,6 @@ pub fn list_popular_families(gpu_total_mb: u64) -> Result<Vec<RegistryModel>> {
             Some(n) => n.to_string(),
             None => continue,
         };
-
-        // Split "gemma3:4b" → family="gemma3", tag="4b"
         let (family, tag) = match full_name.find(':') {
             Some(pos) => (
                 full_name[..pos].to_string(),
@@ -143,57 +198,63 @@ pub fn list_popular_families(gpu_total_mb: u64) -> Result<Vec<RegistryModel>> {
             ),
             None => (full_name.clone(), String::new()),
         };
-
-        // Filter by GPU VRAM estimate from the tag name
         let fits = if gpu_total_mb == 0 {
             true
         } else if let Some(vram_gb) = estimate_vram_gb(&tag) {
             (vram_gb * 1024.0) as u64 <= gpu_total_mb
         } else {
-            // No parseable size in the tag name — include; tag-fetch will filter later
-            true
+            true // include unknown-size families; tag-fetch will filter later
         };
-
+        let description = v
+            .get("description")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .to_string();
         if fits && seen.insert(family.clone()) {
-            results.push(RegistryModel {
-                name: family,
-                description: String::new(),
-            });
+            results.push(RegistryModel { name: family, description });
         }
     }
 
-    Ok(results)
+    results
 }
 
-/// List the canonical size variants for a model family by scraping the Ollama
-/// library page. Returns tags sorted smallest-first by estimated VRAM.
+/// List the size variants for a model family using the OCI registry tags API.
+/// Returns tags that have a parseable VRAM estimate, sorted smallest-first.
 pub fn list_registry_tags(model_name: &str) -> Result<Vec<String>> {
-    let html = client(15)
-        .get(format!("https://ollama.com/library/{}/tags", model_name))
-        .send()?
-        .text()?;
+    list_registry_tags_at("https://registry.ollama.ai", model_name)
+}
 
-    // The page marks canonical sizes with an `x-test-size` attribute:
-    // <span x-test-size class="...">7b</span>
-    let mut tags: Vec<String> = html
-        .split("x-test-size")
-        .skip(1)
-        .filter_map(|chunk| {
-            let gt = chunk.find('>')?;
-            let lt = chunk[gt..].find('<')?;
-            let tag = chunk[gt + 1..gt + lt].trim().to_string();
-            if tag.is_empty() {
-                None
-            } else {
-                Some(tag)
-            }
-        })
+fn list_registry_tags_at(registry_base: &str, model_name: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct TagList {
+        #[serde(default)]
+        tags: Vec<String>,
+    }
+
+    let resp: TagList = client(15)
+        .get(format!(
+            "{}/v2/library/{}/tags/list",
+            registry_base, model_name
+        ))
+        .header("Accept", "application/json")
+        .send()?
+        .json()?;
+
+    // Keep only tags that look like size variants (have a VRAM estimate).
+    // This filters out "latest", digest-style hashes, and preview/rc suffixes
+    // that don't carry size information.
+    let mut tags: Vec<String> = resp
+        .tags
+        .into_iter()
+        .filter(|t| t != "latest" && estimate_vram_gb(t).is_some())
         .collect();
 
+    tags.dedup();
     tags.sort_by(|a, b| {
-        let va = estimate_vram_gb(a).unwrap_or(f32::MAX);
-        let vb = estimate_vram_gb(b).unwrap_or(f32::MAX);
-        va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+        estimate_vram_gb(a)
+            .unwrap_or(f32::MAX)
+            .partial_cmp(&estimate_vram_gb(b).unwrap_or(f32::MAX))
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
 
     Ok(tags)
