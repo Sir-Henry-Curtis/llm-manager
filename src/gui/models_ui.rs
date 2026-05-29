@@ -495,37 +495,30 @@ impl LLMManagerApp {
                 });
             });
 
-            // ── Row 2: description (left 60%, readable) ────────────────────
+            // ── Row 2: description (single truncated line) ─────────────────
             if !entry.model.description.is_empty() {
-                ui.add_space(2.0);
-                let half_w = (ui.available_width() * 0.6).max(220.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(half_w, f32::INFINITY),
-                    egui::Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&entry.model.description)
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(195, 195, 205)),
-                            )
-                            .wrap(),
-                        );
-                    },
+                let desc = truncate_str(&entry.model.description, 60);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(desc)
+                            .size(11.0)
+                            .color(Color32::from_rgb(180, 180, 190)),
+                    )
+                    .truncate(),
                 );
             }
 
-            // ── Row 3: individual size pills (own row, no layout conflicts) ─
+            // ── Row 3: size pills (max 6) ──────────────────────────────────
             {
                 let show_pills = match &entry.tags {
                     Some(tags) => !tags.is_empty(),
                     None => entry.tags_loading,
                 };
                 if show_pills {
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
                         if let Some(tags) = &entry.tags {
-                            for tag in tags.iter().take(10) {
+                            for tag in tags.iter().take(6) {
                                 let vram_gb = ollama::estimate_vram_gb(tag);
                                 let too_large = gpu_info
                                     .as_ref()
@@ -580,212 +573,116 @@ impl LLMManagerApp {
     ) {
         let family = model.ollama_model.split(':').next().unwrap_or(&model.name);
         let current_tag = model.ollama_model.split(':').nth(1).unwrap_or("latest");
+        let is_ollama = model.backend.is_ollama();
 
         ui.push_id(&model.name, |ui| {
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
 
-                // ── Row 1: name / tag  ·  [right] status + action buttons ─────
+                // ── Row 1: name  ·  [right] status label ─────────────────────
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&model.name).strong().size(14.0));
-                    ui.label(
-                        RichText::new(format!("({})", model.ollama_model))
-                            .small()
-                            .weak(),
-                    );
-
-                    if let Some(mb) = loaded_vram_mb {
-                        let (badge, color) = if mb == 0 {
-                            ("Loaded (CPU)".to_string(), Color32::from_rgb(200, 160, 60))
-                        } else {
-                            (
-                                format!("in VRAM ({:.1} GB)", mb as f32 / 1024.0),
-                                Color32::from_rgb(100, 200, 130),
-                            )
+                    if is_ollama {
+                        let color = match &model.status {
+                            ModelStatus::Available => Color32::GREEN,
+                            ModelStatus::Pulling { .. } => Color32::LIGHT_BLUE,
+                            _ => Color32::GRAY,
                         };
-                        ui.label(RichText::new(badge).small().color(color));
+                        super::led(ui, color);
                     }
-
+                    ui.label(RichText::new(&model.name).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         match &model.status {
                             ModelStatus::Available => {
-                                if model.backend.is_ollama() {
-                                    // Ollama-specific actions
-                                    if ui.small_button("Re-download").clicked() {
-                                        self.do_pull(ctx.clone(), model);
-                                    }
-                                    if ui.small_button("Delete").clicked() {
-                                        self.do_delete(ctx.clone(), model);
-                                    }
-                                    if loaded_vram_mb.is_some()
-                                        && ui.small_button("Unload").clicked()
-                                    {
-                                        self.state.lock().unwrap().pending_unload =
-                                            Some(model.ollama_model.clone());
-                                    }
-                                    if model.size_bytes > 0 {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{:.1} GB",
-                                                model.size_bytes as f64 / 1_073_741_824.0
-                                            ))
-                                            .small()
-                                            .weak(),
-                                        );
-                                    }
-                                    // Update-available badge
-                                    if model.update_available == Some(true)
-                                        && ui
-                                            .small_button("↑ Update")
-                                            .on_hover_text(
-                                                "A newer version is available in the registry",
-                                            )
-                                            .clicked()
-                                    {
-                                        self.do_pull(ctx.clone(), model);
-                                    }
-                                } else {
-                                    // Non-Ollama backend: show backend type + server URL
+                                if model.size_bytes > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.1} GB",
+                                            model.size_bytes as f64 / 1_073_741_824.0
+                                        ))
+                                        .small()
+                                        .color(Color32::GREEN),
+                                    );
+                                } else if !is_ollama {
                                     let health_ok = self
-                                        .state
-                                        .lock()
-                                        .unwrap()
+                                        .state.lock().unwrap()
                                         .backend_health
                                         .get(&model.ollama_base)
                                         .map(|h| h.online)
                                         .unwrap_or(false);
-                                    if health_ok {
-                                        super::led(ui, Color32::GREEN);
+                                    let (dot, col) = if health_ok {
+                                        ("● Online", Color32::GREEN)
                                     } else {
-                                        super::led_off(ui, Color32::LIGHT_RED);
-                                    }
+                                        ("● Offline", Color32::LIGHT_RED)
+                                    };
+                                    ui.label(RichText::new(dot).small().color(col));
+                                } else {
+                                    ui.label(RichText::new("✓").small().color(Color32::GREEN));
+                                }
+                                if model.update_available == Some(true) {
                                     ui.label(
-                                        RichText::new(model.backend.label())
+                                        RichText::new("↑ update")
                                             .small()
-                                            .color(Color32::from_rgb(140, 140, 160)),
+                                            .color(Color32::LIGHT_BLUE),
                                     );
-                                }
-
-                                // Remove button (available for all backend types)
-                                if ui.small_button("Remove").clicked() {
-                                    self.state.lock().unwrap().pending_remove =
-                                        Some(model.name.clone());
-                                }
-                                ui.label(RichText::new("Available").small().color(Color32::GREEN));
-                                if model.backend.is_ollama() {
-                                    super::led(ui, Color32::GREEN);
                                 }
                             }
                             ModelStatus::Deleting => {
-                                ui.add(egui::Spinner::new().size(14.0));
-                                ui.colored_label(Color32::YELLOW, "Deleting…");
+                                ui.add(egui::Spinner::new().size(12.0));
+                                ui.label(RichText::new("Deleting…").small().color(Color32::YELLOW));
                             }
                             ModelStatus::NotFound => {
-                                if ollama_online {
-                                    let queued = {
-                                        let s = self.state.lock().unwrap();
-                                        s.pull_queue.iter().any(|r| r.model_name == model.name)
-                                    };
-                                    if queued {
-                                        if ui.small_button("Dequeue").clicked() {
-                                            let mut s = self.state.lock().unwrap();
-                                            s.pull_queue.retain(|r| r.model_name != model.name);
-                                        }
-                                        ui.label(
-                                            RichText::new("Queued")
-                                                .small()
-                                                .color(Color32::LIGHT_BLUE),
-                                        );
-                                    } else if ui.button("Download").clicked() {
-                                        self.do_pull(ctx.clone(), model);
-                                    }
-                                    if !model.size_hint.is_empty() {
-                                        ui.label(RichText::new(&model.size_hint).small().weak());
-                                    }
-                                }
-                                if ui.small_button("Remove").clicked() {
-                                    self.state.lock().unwrap().pending_remove =
-                                        Some(model.name.clone());
-                                }
                                 ui.label(RichText::new("Not downloaded").small().weak());
-                                super::led_off(ui, Color32::GRAY);
                             }
-                            ModelStatus::Pulling { fraction, text } => {
-                                let frac = *fraction;
-                                let pct = if frac > 0.0 {
-                                    format!("{:.0}%", frac * 100.0)
-                                } else {
-                                    text.clone()
-                                };
-                                // Cancel button for the active pull
-                                let is_active =
-                                    self.state.lock().unwrap().active_pull_name.as_deref()
-                                        == Some(&model.name);
-                                if is_active && ui.small_button("Cancel").clicked() {
-                                    if let Some(cancel) =
-                                        self.state.lock().unwrap().active_cancel.clone()
-                                    {
-                                        cancel.store(true, Ordering::Relaxed);
-                                    }
-                                }
-                                ui.add(egui::ProgressBar::new(frac).desired_width(160.0).text(pct));
+                            ModelStatus::Pulling { .. } => {
                                 ui.label(
-                                    RichText::new("Downloading")
+                                    RichText::new("Downloading…")
                                         .small()
                                         .color(Color32::LIGHT_BLUE),
                                 );
                             }
-                            ModelStatus::PullError(e) => {
-                                if ollama_online && ui.small_button("Retry").clicked() {
-                                    self.do_pull(ctx.clone(), model);
-                                }
-                                ui.colored_label(Color32::RED, "Error");
-                                ui.label(RichText::new(e).small().color(Color32::RED));
+                            ModelStatus::PullError(_) => {
+                                ui.label(RichText::new("Error").small().color(Color32::RED));
                             }
                             ModelStatus::Unknown => {
                                 ui.add(egui::Spinner::new().size(12.0));
-                                ui.label(RichText::new("Checking…").small().weak());
                             }
                         }
                     });
                 });
 
-                // ── Row 2: description + source ───────────────────────────────
-                let source_label = model_source_label(model);
-                if !model.description.is_empty() || !source_label.is_empty() {
-                    ui.add_space(2.0);
-                    let half_w = (ui.available_width() * 0.6).max(220.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(half_w, f32::INFINITY),
-                        egui::Layout::top_down(Align::LEFT),
-                        |ui| {
-                            if !model.description.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&model.description)
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(195, 195, 205)),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            ui.label(
-                                RichText::new(format!("(model source: {source_label})"))
-                                    .size(11.0)
-                                    .weak(),
-                            );
-                        },
+                // ── Row 2: tag · VRAM badge ───────────────────────────────────
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&model.ollama_model)
+                            .monospace()
+                            .size(11.0)
+                            .weak(),
                     );
-                }
+                    if let Some(mb) = loaded_vram_mb {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (badge, color) = if mb == 0 {
+                                ("CPU", Color32::from_rgb(200, 160, 60))
+                            } else {
+                                // borrow as a temporary string
+                                ("VRAM", Color32::from_rgb(100, 200, 130))
+                            };
+                            let text = if mb == 0 {
+                                format!("in {badge}")
+                            } else {
+                                format!("{:.1}GB {badge}", mb as f32 / 1024.0)
+                            };
+                            ui.label(RichText::new(text).size(11.0).color(color));
+                        });
+                    }
+                });
 
-                // ── Row 3: size pills (sorted smallest → largest) ─────────────
+                // ── Row 3: size pills ─────────────────────────────────────────
                 {
                     let has_current = !current_tag.is_empty() && current_tag != "latest";
+                    let is_pulling = matches!(model.status, ModelStatus::Pulling { .. });
+
                     match &model.available_tags {
                         None => {
-                            // Suppress tags-loading spinner while a pull is in progress —
-                            // the progress bar already communicates status.
-                            let is_pulling = matches!(model.status, ModelStatus::Pulling { .. });
                             if has_current || (model.tags_loading && !is_pulling) {
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -802,14 +699,8 @@ impl LLMManagerApp {
                                         } else {
                                             super::pill(ui, current_tag, too_large)
                                         };
-                                        if too_large {
-                                            resp.on_hover_text(
-                                                "Too large for GPU — will run on CPU (very slow)",
-                                            );
-                                        } else if let Some(gb) = vram_gb {
-                                            resp.on_hover_text(format!(
-                                                "~{gb:.1} GB VRAM — current size"
-                                            ));
+                                        if let Some(gb) = vram_gb {
+                                            resp.on_hover_text(format!("~{gb:.1} GB VRAM"));
                                         }
                                     }
                                     if model.tags_loading && !is_pulling {
@@ -819,71 +710,35 @@ impl LLMManagerApp {
                             }
                         }
                         Some(tags) => {
-                            // Tags loaded — iterate in sorted order; current tag shown as selected.
-                            // When configured without an explicit tag (current_tag == "latest") and
-                            // there is exactly one size available, treat that size as the current one
-                            // because :latest is an alias for it.
                             let effective_current = if current_tag == "latest" {
                                 let non_latest: Vec<&String> =
                                     tags.iter().filter(|t| t.as_str() != "latest").collect();
-                                if non_latest.len() == 1 {
-                                    non_latest[0].as_str()
-                                } else {
-                                    current_tag
-                                }
+                                if non_latest.len() == 1 { non_latest[0].as_str() } else { current_tag }
                             } else {
                                 current_tag
                             };
 
-                            let has_any = !tags.is_empty() || has_current;
-                            if has_any {
+                            if !tags.is_empty() || has_current {
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let mut current_shown = false;
-                                    for tag in tags.iter().take(12) {
-                                        if tag == "latest" {
-                                            continue;
-                                        }
+                                    for tag in tags.iter().filter(|t| t.as_str() != "latest").take(8) {
                                         let vram_gb = ollama::estimate_vram_gb(tag);
                                         let too_large = gpu_info.as_ref().is_some_and(|g| {
                                             vram_gb.is_some_and(|v| g.too_large(v))
                                         });
-
                                         if tag == effective_current {
                                             current_shown = true;
-                                            let is_downloaded =
-                                                matches!(model.status, ModelStatus::Available);
-                                            let resp = if is_downloaded {
-                                                super::pill_selected(ui, tag, too_large)
-                                            } else {
-                                                super::pill(ui, tag, too_large)
-                                            };
-                                            if too_large {
-                                                resp.on_hover_text(
-                                                "Too large for GPU — will run on CPU (very slow)",
-                                            );
-                                            } else if let Some(gb) = vram_gb {
-                                                resp.on_hover_text(format!(
-                                                    "~{gb:.1} GB VRAM — current size"
-                                                ));
+                                            let is_dl = matches!(model.status, ModelStatus::Available);
+                                            let r = if is_dl { super::pill_selected(ui, tag, too_large) }
+                                                    else { super::pill(ui, tag, too_large) };
+                                            if let Some(gb) = vram_gb {
+                                                r.on_hover_text(format!("~{gb:.1} GB VRAM (current)"));
                                             }
                                         } else {
-                                            let (resp, clicked) =
-                                                super::pill_button(ui, tag, too_large);
-                                            if too_large {
-                                                resp.on_hover_text(format!(
-                                                "~{:.1} GB — too large for GPU, will run on CPU. \
-                                                 Click to select, then use Download.",
-                                                vram_gb.unwrap_or(0.0)
-                                            ));
-                                            } else if let Some(gb) = vram_gb {
-                                                resp.on_hover_text(format!(
-                                                "~{gb:.1} GB VRAM — click to select this size, then use Download"
-                                            ));
-                                            } else {
-                                                resp.on_hover_text(
-                                                    "Click to select this size, then use Download",
-                                                );
+                                            let (r, clicked) = super::pill_button(ui, tag, too_large);
+                                            if let Some(gb) = vram_gb {
+                                                r.on_hover_text(format!("~{gb:.1} GB VRAM — click to select"));
                                             }
                                             if clicked {
                                                 self.state.lock().unwrap().pending_switch = Some((
@@ -894,28 +749,17 @@ impl LLMManagerApp {
                                             }
                                         }
                                     }
-                                    // If current_tag wasn't in the fetched list, append it
                                     if !current_shown && has_current {
                                         let vram_gb = super::parse_size_hint_gb(&model.size_hint)
                                             .or_else(|| ollama::estimate_vram_gb(current_tag));
                                         let too_large = gpu_info.as_ref().is_some_and(|g| {
                                             vram_gb.is_some_and(|v| g.too_large(v))
                                         });
-                                        let is_downloaded =
-                                            matches!(model.status, ModelStatus::Available);
-                                        let resp = if is_downloaded {
-                                            super::pill_selected(ui, current_tag, too_large)
-                                        } else {
-                                            super::pill(ui, current_tag, too_large)
-                                        };
-                                        if too_large {
-                                            resp.on_hover_text(
-                                                "Too large for GPU — will run on CPU (very slow)",
-                                            );
-                                        } else if let Some(gb) = vram_gb {
-                                            resp.on_hover_text(format!(
-                                                "~{gb:.1} GB VRAM — current size"
-                                            ));
+                                        let is_dl = matches!(model.status, ModelStatus::Available);
+                                        let r = if is_dl { super::pill_selected(ui, current_tag, too_large) }
+                                                else { super::pill(ui, current_tag, too_large) };
+                                        if let Some(gb) = vram_gb {
+                                            r.on_hover_text(format!("~{gb:.1} GB VRAM"));
                                         }
                                     }
                                 });
@@ -926,34 +770,108 @@ impl LLMManagerApp {
 
                 // ── Row 4: download progress ───────────────────────────────────
                 if let ModelStatus::Pulling { fraction, text } = &model.status {
-                    ui.add_space(4.0);
-                    ui.add(egui::ProgressBar::new(*fraction).desired_width(ui.available_width()));
-                    ui.label(RichText::new(text).small().weak());
+                    let frac = *fraction;
+                    let pct = if frac > 0.0 {
+                        format!("{:.0}%", frac * 100.0)
+                    } else {
+                        text.clone()
+                    };
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width())
+                            .text(pct),
+                    );
                 }
 
-                // ── Row 5: per-model request stats + sparkline ─────────────────
+                // ── Row 5: action buttons (right-aligned) ─────────────────────
+                ui.add_space(2.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match &model.status {
+                        ModelStatus::Available => {
+                            if is_ollama {
+                                if ui.small_button("Re-DL").on_hover_text("Re-download").clicked() {
+                                    self.do_pull(ctx.clone(), model);
+                                }
+                                if ui.small_button("Delete").clicked() {
+                                    self.do_delete(ctx.clone(), model);
+                                }
+                                if loaded_vram_mb.is_some() && ui.small_button("Unload").clicked() {
+                                    self.state.lock().unwrap().pending_unload =
+                                        Some(model.ollama_model.clone());
+                                }
+                                if model.update_available == Some(true)
+                                    && ui.small_button("↑ Update").clicked()
+                                {
+                                    self.do_pull(ctx.clone(), model);
+                                }
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                self.state.lock().unwrap().pending_remove =
+                                    Some(model.name.clone());
+                            }
+                        }
+                        ModelStatus::NotFound => {
+                            if ui.small_button("Remove").clicked() {
+                                self.state.lock().unwrap().pending_remove =
+                                    Some(model.name.clone());
+                            }
+                            if ollama_online {
+                                let queued = {
+                                    let s = self.state.lock().unwrap();
+                                    s.pull_queue.iter().any(|r| r.model_name == model.name)
+                                };
+                                if queued {
+                                    if ui.small_button("Dequeue").clicked() {
+                                        let mut s = self.state.lock().unwrap();
+                                        s.pull_queue.retain(|r| r.model_name != model.name);
+                                    }
+                                } else if ui.button("Download").clicked() {
+                                    self.do_pull(ctx.clone(), model);
+                                }
+                            }
+                        }
+                        ModelStatus::Pulling { .. } => {
+                            let is_active = self.state.lock().unwrap().active_pull_name.as_deref()
+                                == Some(&model.name);
+                            if is_active && ui.small_button("Cancel").clicked() {
+                                if let Some(cancel) =
+                                    self.state.lock().unwrap().active_cancel.clone()
+                                {
+                                    cancel.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        ModelStatus::PullError(e) => {
+                            if ollama_online && ui.small_button("Retry").clicked() {
+                                self.do_pull(ctx.clone(), model);
+                            }
+                            ui.label(RichText::new(e).small().color(Color32::RED));
+                        }
+                        _ => {}
+                    }
+                });
+
+                // ── Row 6: stats + sparkline ───────────────────────────────────
                 let stats_opt = {
                     let s = self.state.lock().unwrap();
                     s.model_stats.get(&model.name).cloned()
                 };
                 if let Some(ref st) = stats_opt {
                     if st.requests > 0 {
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{} reqs · {}→{} tok · p50 {:.1}s · p95 {:.1}s",
+                                    "{} reqs · p50 {:.1}s",
                                     st.requests,
-                                    super::format_tokens(st.tokens_in),
-                                    super::format_tokens(st.tokens_out),
                                     st.latency_p50_ms / 1000.0,
-                                    st.latency_p95_ms / 1000.0,
                                 ))
-                                .small()
+                                .size(11.0)
                                 .weak(),
                             );
                             if !st.recent_latencies.is_empty() {
-                                super::draw_sparkline(ui, &st.recent_latencies, 80.0, 16.0);
+                                super::draw_sparkline(ui, &st.recent_latencies, 60.0, 14.0);
                             }
                         });
                     }
@@ -1106,14 +1024,10 @@ impl LLMManagerApp {
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
 
-                // ── Row 1: name | size + Add button ─────────────────────────
+                // ── Row 1: truncated name | [right] Add button ──────────────
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&short_name).strong());
-                    ui.label(
-                        RichText::new(format!("by {username}"))
-                            .small()
-                            .weak(),
-                    );
+                    ui.label(RichText::new(truncate_str(&short_name, 26)).strong());
+                    ui.label(RichText::new(format!("by {username}")).size(11.0).weak());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     match &default_add_target {
                             Some((quant, size_gb, is_cpu_only)) => {
@@ -1162,12 +1076,12 @@ impl LLMManagerApp {
                     );
                 }
 
-                // ── Row 3: quant pills ───────────────────────────────────────
+                // ── Row 3: quant pills (max 5) ───────────────────────────────
                 if let Some(files) = &entry.files {
                     if !files.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| {
-                            for file in files.iter().take(10) {
+                            for file in files.iter().take(5) {
                                 let quant = file.quant_label();
                                 let fits = (file.size_gb() * 1024.0) as u64 <= gpu_total_mb;
                                 let too_large = gpu_info.is_some() && !fits;
@@ -1310,6 +1224,17 @@ fn section_label(ui: &mut egui::Ui, title: &str) {
         );
     });
     ui.add_space(6.0);
+}
+
+/// Truncate a string to `max_chars` unicode scalar values, appending "…" if trimmed.
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
 }
 
 fn model_source_label(model: &ModelUiState) -> String {
