@@ -4,7 +4,7 @@
 
 Native egui desktop app that manages a local LiteLLM proxy backed by Ollama and other compatible backends. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, an embedded console that unifies setup output and proxy logs (level/keyword filter, stdin input bar, ring-buffered), an amber repair banner for incomplete installs, a Settings window (Components / Server / Advanced tabs) with one-click repair, app-level rolling file log via `tracing`+`tracing-appender`, cross-platform CPU bar via `sysinfo`, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), Ollama error banners for CUDA/OOM/version-mismatch events, a live admin UI health indicator with one-click open, **multi-backend routing** (llama.cpp, vLLM, LM Studio, OpenAI-compatible servers) with live health indicators and one-click LM Studio import, and pre-built binaries for Linux/macOS/Windows published via GitHub Actions on every tagged release. 88-test suite; CI on Linux, macOS, and Windows. GUI code split into a clean 9-file module tree (`src/gui/*.rs`).
 
-**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0), M7 (v0.8.0), M8 (v0.9.0).
+**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0), M7 (v0.8.0), M8 (v0.9.0), M9 (v0.10.0).
 
 ---
 
@@ -453,7 +453,55 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 ---
 
-## Milestone 12 — OS Integration (v0.13.0)
+## Milestone 12 — llama-server Install and Process Lifecycle (v0.13.0)
+
+**Goal:** Users who download a split GGUF can go from "files on disk" to "model serving requests" without touching a terminal. llm-manager installs llama-server automatically, starts and stops it as a managed subprocess, and surfaces its health in the same way as Ollama.
+
+**Done when:** Clicking "Install llama-server" downloads and installs the platform binary; configured LlamaCpp models auto-start llama-server when the proxy starts; the server is stopped cleanly when the proxy stops; the model card shows a live health indicator.
+
+**Architecture decisions:**
+
+- **Binary source**: llama.cpp publishes pre-built release binaries on GitHub (`github.com/ggerganov/llama.cpp/releases/latest`). The platform asset follows the naming convention `llama-{version}-bin-{platform}.zip`. The installer downloads the ZIP, extracts `llama-server` (or `llama-server.exe`), and places it in `{data_dir}/bin/`. The existing `check_llama_server_component` already probes this location first.
+
+- **Process model**: One `llama-server` instance per active LlamaCpp model. The server is launched with `--model {model_path} --port {port} --host 127.0.0.1` when the LiteLLM proxy starts and a LlamaCpp model is configured. It is terminated when the proxy stops. Multiple LlamaCpp models use different ports (8080, 8081, …) allocated at startup.
+
+- **Port allocation**: `GuiState` tracks `llama_server_ports: HashMap<String, u16>` mapping model name → port. Port is persisted in `ModelConfig.llama_server_port: Option<u16>` so the assigned port survives restarts and is reflected in the `ollama_base` URL emitted to the LiteLLM YAML.
+
+- **Health monitoring**: The existing `BackendHealth` polling already checks `http://localhost:{port}/health` for LlamaCpp models. No new polling code needed; the `BackendHealth.online` flag is what drives the model card LED.
+
+- **Console integration**: llama-server stdout/stderr is forwarded to the embedded console via `spawn_logged_cmd`, so the user can see model-loading progress and errors in the same pane as everything else.
+
+- **Startup ordering**: llama-server must be healthy before LiteLLM is started (otherwise LiteLLM's health check against the backend fails). `do_start` is extended to start any configured llama-server instances, wait for their `/health` endpoints to respond (up to 30 s), then start LiteLLM.
+
+| Task | Notes | Status |
+| --- | --- | --- |
+| One-click llama-server install | `do_install_llama_server`: detect platform, fetch latest release asset URL, download ZIP to temp, extract `llama-server[.exe]` to `{data_dir}/bin/`, update `install_health` | todo |
+| Install progress in console | Stream download progress (bytes / total) to the console via `spawn_logged_cmd` or direct `push_line` calls; show a spinner in the Components tab during install | todo |
+| `llama_server_port` on `ModelConfig` | `Option<u16>`, serde default None; persisted to TOML; allocated sequentially from 8080 on first use | todo |
+| Port allocation on startup | `allocate_llama_ports(cfg)` assigns unique ports starting from 8080 to all LlamaCpp models that don't already have one; saves config if any ports were assigned | todo |
+| Start llama-server with model | `start_llama_server(model_name, model_path, port)` spawns `llama-server --model {path} --port {port} --host 127.0.0.1` via `spawn_logged_cmd` with its PID tracked in `GuiState.llama_pids: HashMap<String, u32>` | todo |
+| Health-gate before LiteLLM | `do_start` polls `GET http://127.0.0.1:{port}/health` for each LlamaCpp model (max 30 s, 500 ms interval) before spawning LiteLLM | todo |
+| Stop llama-server on proxy stop | `do_stop` sends SIGTERM (Unix) / `TerminateProcess` (Windows) to each PID in `llama_pids`, clears the map | todo |
+| Restart on model change | When a LlamaCpp model's `model_path` changes, stop the old instance and start a new one | todo |
+| Model card: llama-server status | Show "llama-server not installed" warning label in the model card when `BackendHealth.online` is false and the backend is LlamaCpp | todo |
+| Install button in Components tab | "Install" button next to the llama-server row (disabled if already installed); triggers `do_install_llama_server` | todo |
+| Tests: port allocation | `allocate_ports_assigns_sequentially`, `allocate_ports_skips_existing` | todo |
+| Tests: install asset URL | Mock GitHub releases API; assert platform-correct asset URL is selected | todo |
+
+**Acceptance criteria:**
+
+- A user with no prior llama.cpp experience can click "Install" in the Components tab and have a working llama-server binary in under 5 minutes on all three platforms.
+- Configured LlamaCpp models start automatically when the proxy starts; no manual `llama-server` command is required.
+- llama-server stdout/stderr is visible in the embedded console.
+- Stopping the proxy terminates all llama-server instances cleanly.
+- `cargo test` passes with zero failures on Linux, macOS, and Windows.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
+
+---
+
+## Milestone 13 — OS Integration (v0.14.0)
 
 **Goal:** llm-manager lives in the system tray, starts with the OS, and manages the proxy lifecycle without the main window needing to be open.
 
@@ -484,7 +532,7 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 ---
 
-## Milestone 13 — Auto-Update and Release Gates (v0.14.0)
+## Milestone 14 — Auto-Update and Release Gates (v0.15.0)
 
 **Goal:** The app keeps itself up to date without user intervention and ships through a reproducible, auditable release process.
 
@@ -515,7 +563,7 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 ---
 
-## Milestone 14 — v1.0 Production Readiness (v1.0.0)
+## Milestone 15 — v1.0 Production Readiness (v1.0.0)
 
 **Goal:** llm-manager is stable enough to be used as local AI infrastructure by a small team without requiring manual maintenance. All three platforms pass a structured QA checklist. Documentation is complete.
 
@@ -607,9 +655,10 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | 6 — Distribution Packages | v0.7.0 | .deb, .dmg, .msi, Flatpak | ✅ |
 | 7 — Application Shell & Embedded Console | v0.8.0 | Embedded console, stdin input bar, menu bar, Settings window, component management | ✅ |
 | 8 — GUI Module Split + Multi-Backend Support | v0.9.0 | Module split + llama.cpp, vLLM, LM Studio, OpenAI-compat | ✅ |
-| 9 — Split GGUF Download and llama.cpp Backend | v0.10.0 | Multi-shard HF download, llama-server integration | todo |
+| 9 — Split GGUF Download and llama.cpp Backend | v0.10.0 | Multi-shard HF download, shard grouping, manifest resume | ✅ |
 | 10 — MCP Server Management | v0.11.0 | Health checks, auto-discover | todo |
 | 11 — Model Routing and VRAM Policies | v0.12.0 | Routing rules, eviction, index | todo |
-| 12 — OS Integration | v0.13.0 | Tray, autostart, Wayland | todo |
-| 13 — Auto-Update and Release Gates | v0.14.0 | Self-update, CI pipeline | todo |
-| 14 — v1.0 Production Readiness | v1.0.0 | QA, plugin API, docs complete | todo |
+| 12 — llama-server Install and Process Lifecycle | v0.13.0 | One-click install, auto-start/stop with proxy | todo |
+| 13 — OS Integration | v0.14.0 | Tray, autostart, Wayland | todo |
+| 14 — Auto-Update and Release Gates | v0.15.0 | Self-update, CI pipeline | todo |
+| 15 — v1.0 Production Readiness | v1.0.0 | QA, plugin API, docs complete | todo |
