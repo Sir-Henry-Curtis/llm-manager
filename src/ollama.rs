@@ -430,6 +430,7 @@ fn decode_html_entities(s: &str) -> String {
 pub struct HfModel {
     pub model_id: String, // "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"
     pub downloads: u64,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -545,25 +546,41 @@ fn parse_hf_models(json: &serde_json::Value) -> Result<Vec<HfModel>> {
                 .and_then(|n| n.as_str())?
                 .to_string();
             let downloads = v.get("downloads").and_then(|d| d.as_u64()).unwrap_or(0);
+            let description = v
+                .get("description")
+                .and_then(|d| d.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             Some(HfModel {
                 model_id,
                 downloads,
+                description,
             })
         })
         .collect())
 }
 
 /// List GGUF files in a HuggingFace repository, sorted by size ascending.
-pub fn list_hf_repo_files(model_id: &str) -> Result<Vec<HfFile>> {
+/// Also returns the model's description from the model card, if present.
+pub fn list_hf_repo_files(model_id: &str) -> Result<(Vec<HfFile>, Option<String>)> {
     list_hf_repo_files_at("https://huggingface.co", model_id)
 }
 
-fn list_hf_repo_files_at(hf_base: &str, model_id: &str) -> Result<Vec<HfFile>> {
+fn list_hf_repo_files_at(
+    hf_base: &str,
+    model_id: &str,
+) -> Result<(Vec<HfFile>, Option<String>)> {
     let json: serde_json::Value = client(15)
         .get(format!("{}/api/models/{}", hf_base, model_id))
         .query(&[("blobs", "true")])
         .send()?
         .json()?;
+
+    let description = json
+        .get("description")
+        .and_then(|d| d.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let siblings = json
         .get("siblings")
@@ -591,7 +608,7 @@ fn list_hf_repo_files_at(hf_base: &str, model_id: &str) -> Result<Vec<HfFile>> {
         .collect();
 
     files.sort_by_key(|f| f.size_bytes);
-    Ok(files)
+    Ok((files, description))
 }
 
 /// Shorten a HF model_id to a display-friendly name.
@@ -930,13 +947,15 @@ mod tests {
             .mock("GET", mockito::Matcher::Any)
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"[{"id":"bartowski/Llama-3-GGUF","downloads":500000},{"id":"TheBloke/Mistral-GGUF","downloads":200000}]"#)
+            .with_body(r#"[{"id":"bartowski/Llama-3-GGUF","downloads":500000,"description":"Llama 3 GGUF quants"},{"id":"TheBloke/Mistral-GGUF","downloads":200000}]"#)
             .create();
 
         let models = search_hf_gguf_at(&server.url(), "llama").unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].model_id, "bartowski/Llama-3-GGUF");
         assert_eq!(models[0].downloads, 500_000);
+        assert_eq!(models[0].description.as_deref(), Some("Llama 3 GGUF quants"));
+        assert!(models[1].description.is_none());
     }
 
     #[test]
@@ -964,7 +983,7 @@ mod tests {
             )
             .create();
 
-        let files = list_hf_repo_files_at(&server.url(), "test/repo").unwrap();
+        let (files, _desc) = list_hf_repo_files_at(&server.url(), "test/repo").unwrap();
         assert_eq!(files.len(), 2);
         // sorted by size ascending
         assert_eq!(files[0].rfilename, "model-Q4_K_M.gguf");

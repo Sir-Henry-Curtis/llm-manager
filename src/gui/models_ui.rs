@@ -916,6 +916,18 @@ impl LLMManagerApp {
                     });
                 }
 
+                // ── Row 2.5: description ─────────────────────────────────────
+                if let Some(desc) = &entry.model.description {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(desc)
+                                .size(11.0)
+                                .color(Color32::from_rgb(180, 180, 190)),
+                        )
+                        .truncate(),
+                    );
+                }
+
                 // ── Row 3: quant pills (all, wrapped) ────────────────────────
                 if let Some(files) = &entry.files {
                     if !files.is_empty() {

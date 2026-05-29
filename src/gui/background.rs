@@ -179,7 +179,8 @@ pub(crate) fn fetch_hf_files_parallel(
                 .unwrap_or_default()
         };
         thread::spawn(move || {
-            let files = ollama::list_hf_repo_files(&model_id).unwrap_or_default();
+            let (files, description) =
+                ollama::list_hf_repo_files(&model_id).unwrap_or_default();
             let mut s = state2.lock().unwrap();
             let list = if popular {
                 &mut s.hf_popular
@@ -190,6 +191,9 @@ pub(crate) fn fetch_hf_files_parallel(
                 if entry.model.model_id == model_id {
                     entry.files = Some(files);
                     entry.files_loading = false;
+                    if entry.model.description.is_none() {
+                        entry.model.description = description;
+                    }
                 }
             }
             drop(s);
