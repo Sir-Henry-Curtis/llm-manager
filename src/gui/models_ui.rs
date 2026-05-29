@@ -444,12 +444,11 @@ impl LLMManagerApp {
                 // ── Row 1: name  ·  [right] status label ─────────────────────
                 ui.horizontal(|ui| {
                     if is_ollama {
-                        let color = match &model.status {
-                            ModelStatus::Available => Color32::GREEN,
-                            ModelStatus::Pulling { .. } => Color32::LIGHT_BLUE,
-                            _ => Color32::GRAY,
+                        match &model.status {
+                            ModelStatus::Available => super::led(ui, Color32::GREEN),
+                            ModelStatus::Pulling { .. } => super::led(ui, Color32::LIGHT_BLUE),
+                            _ => super::led_off(ui, Color32::GRAY),
                         };
-                        super::led(ui, color);
                     }
                     ui.label(RichText::new(&model.name).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

@@ -591,7 +591,7 @@ fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context, sys: &mut sysinf
 
         if matches!(
             m.status,
-            ModelStatus::Pulling { .. } | ModelStatus::Deleting
+            ModelStatus::Pulling { .. } | ModelStatus::Deleting | ModelStatus::PullError(_)
         ) {
             continue;
         }

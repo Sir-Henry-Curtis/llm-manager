@@ -321,6 +321,9 @@ where
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+            if let Some(err) = val["error"].as_str() {
+                return Err(anyhow::anyhow!("{}", err));
+            }
             let status = val["status"].as_str().unwrap_or("").to_string();
             let completed = val["completed"].as_u64().unwrap_or(0);
             let total = val["total"].as_u64().unwrap_or(0);
