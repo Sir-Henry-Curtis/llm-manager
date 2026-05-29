@@ -340,7 +340,62 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 ---
 
-## Milestone 9 — MCP Server Management (v0.10.0)
+## Milestone 9 — Split GGUF Download and llama.cpp Backend (v0.10.0)
+
+**Goal:** Models that exist only as multi-shard split GGUFs on HuggingFace can be browsed, downloaded in their entirety, and served via llama.cpp — all from inside the GUI without ever opening a terminal.
+
+**Context:** Ollama cannot pull split GGUF files (ollama/ollama#5245). Large models like Qwen3-Coder-Next-235B only exist as shards (e.g. three 50 GB parts). llama.cpp's `llama-server` handles split GGUFs natively by passing the first shard as `--model`. The shard total is the model's true VRAM/RAM requirement.
+
+**Done when:** A user can see split-only quant sizes in the HF browser, download all shards with progress feedback, and find a ready-to-use llama.cpp backend entry in their Configured panel — without writing any config or running any commands manually.
+
+**Architecture decisions:**
+
+- **Shard grouping at fetch time**: `list_hf_repo_files` already filters split shards out. This milestone adds a second pass that collects and groups shards by quant label (`-00001-of-N` through `-N-of-N`), computes the total size across all parts, and returns them as `HfFileSplit { quant, parts: Vec<HfFile>, total_bytes }`. Single-file GGUFs and split groups are both shown in the HF card; only the total size is used for GPU filtering.
+
+- **Download storage**: Shards are saved to `{data_dir}/models/{sanitized_repo_id}/{quant}/` — one subdirectory per quant variant. A `.manifest.json` alongside the files records which shards have been downloaded, their expected sizes, and whether the set is complete. This enables resume on interrupted downloads.
+
+- **Download flow**: A new `start_split_pull_thread` variant iterates shards in order, downloading each via direct HTTP to the HuggingFace CDN blob URL obtained from the siblings API. Progress reports both shard index and total bytes received across all parts. The existing `PullRequest` / `active_pull_name` / `active_cancel` infrastructure is reused.
+
+- **llama-server detection**: `setup::check_llama_server()` probes `llama-server --version` in PATH. Result stored in `GuiState.llama_server_available`. The Components tab gains a `llama-server` row. If absent, a one-click install flow downloads the latest llama.cpp release binary for the current platform.
+
+- **Auto-configure backend**: After a successful full download, a `ModelConfig` is added automatically with `backend = LlamaCpp`, `ollama_model` = the display name, `ollama_base` = `http://localhost:8080` (default llama-server port), and `model_path` = the first shard's absolute path. `generate_litellm_yaml` already emits the correct `openai/<name>` provider prefix for `LlamaCpp` entries.
+
+- **llama-server lifecycle**: Starting, stopping, and monitoring llama-server as a subprocess (so the user does not need to manage it manually) is deferred to M10.
+
+| Task | Notes | Status |
+| --- | --- | --- |
+| Shard grouping in `list_hf_repo_files` | Second pass after single-file collection: group `-00001-of-N` … `-N-of-N` by quant; compute `total_bytes`; return as `HfFileSplit` alongside `HfFile` | todo |
+| `HfFileSplit` struct | `{ quant: String, parts: Vec<HfFile>, total_bytes: u64, shard_count: u32 }` in `ollama.rs`; `size_gb()` over total | todo |
+| HF card: split quant pills | Render `HfFileSplit` entries with a `⊞` or shard-count badge; GPU filter uses `total_bytes`; "click to download via llama.cpp" tooltip | todo |
+| `start_split_pull_thread` | Downloads shards sequentially; checks `.manifest.json` to skip already-complete parts (resume); reports `(shard_idx, total_fraction, status)` progress | todo |
+| `.manifest.json` format | `{ quant, parts: [{ filename, size_bytes, sha256?, done }], total_bytes }`; written atomically per shard completion | todo |
+| Resume on re-open | At startup, scan `{data_dir}/models/` for incomplete manifests; surface as `Pulling { fraction }` state in the model card so progress is visible | todo |
+| `model_path` field on `ModelConfig` | Optional `String`; serialised to TOML; used by `generate_litellm_yaml` for llama.cpp entries to emit `model` in `litellm_params` | todo |
+| Auto-add backend entry post-download | On manifest completion, push `ModelConfig { backend: LlamaCpp, model_path: first_shard_path, … }` and save config | todo |
+| `setup::check_llama_server` | `Command::new("llama-server").arg("--version")`; returns `ComponentInfo`; called in `component_status()` | todo |
+| Components tab: llama-server row | Show version or "not found"; one-click Install downloads the latest llama.cpp release binary from GitHub for the current platform | todo |
+| llama-server install flow | `start_llama_server_install_thread`: download platform binary from `github.com/ggerganov/llama.cpp/releases/latest`; place in `{data_dir}/bin/`; prepend to PATH for subprocesses | todo |
+| GPU filter for split groups | `total_bytes / 1024 / 1024` as VRAM MB; same `gpu_info.too_large()` path as single-file pills | todo |
+| Tests: shard grouping | `group_shards_produces_correct_total`, `group_shards_ignores_singles`, `group_shards_mixed_repo` | todo |
+| Tests: manifest round-trip | Write manifest, mark one shard done, reload, assert correct `done` flags | todo |
+| Tests: `check_llama_server` | Mock `which`/PATH; assert `is_ok` and `version` fields | todo |
+
+**Acceptance criteria:**
+
+- A HF card for a split-only repo shows grouped quant pills with total size and a shard count badge; individual shard filenames are never visible in the UI.
+- GPU filter applies to the total size; a 3 × 50 GB model is hidden when GPU budget < 150 GB.
+- Clicking a split pill starts a sequential multi-shard download that shows per-shard and overall progress.
+- An interrupted download resumes from the last complete shard on the next attempt.
+- After a successful full download, a llama.cpp backend entry appears in the Configured panel automatically.
+- `check_llama_server` correctly reports version or absence; the Components tab shows the result.
+- `cargo test` passes with zero failures on Linux, macOS, and Windows.
+- `cargo clippy -- -D warnings` produces zero warnings.
+- CI is green before the milestone version is tagged.
+- All new code introduced in this milestone is covered by unit or integration tests.
+
+---
+
+## Milestone 10 — MCP Server Management (v0.11.0)
 
 **Goal:** MCP servers are first-class citizens with health monitoring, auto-discovery, and log access — not just config entries that may or may not be working.
 
@@ -369,7 +424,7 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 ---
 
-## Milestone 10 — Model Routing and VRAM Policies (v0.11.0)
+## Milestone 11 — Model Routing and VRAM Policies (v0.12.0)
 
 **Goal:** Replace brittle HTML scraping with a reliable model index, add routing rules for multi-backend setups, and manage VRAM automatically when multiple models compete for GPU memory.
 
@@ -398,7 +453,7 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 ---
 
-## Milestone 11 — OS Integration (v0.12.0)
+## Milestone 12 — OS Integration (v0.13.0)
 
 **Goal:** llm-manager lives in the system tray, starts with the OS, and manages the proxy lifecycle without the main window needing to be open.
 
@@ -429,7 +484,7 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 ---
 
-## Milestone 12 — Auto-Update and Release Gates (v0.13.0)
+## Milestone 13 — Auto-Update and Release Gates (v0.14.0)
 
 **Goal:** The app keeps itself up to date without user intervention and ships through a reproducible, auditable release process.
 
@@ -460,7 +515,7 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 ---
 
-## Milestone 13 — v1.0 Production Readiness (v1.0.0)
+## Milestone 14 — v1.0 Production Readiness (v1.0.0)
 
 **Goal:** llm-manager is stable enough to be used as local AI infrastructure by a small team without requiring manual maintenance. All three platforms pass a structured QA checklist. Documentation is complete.
 
@@ -532,7 +587,7 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | CPU % indicator shows zero on Windows — `read_cpu_stat()` is Linux-only; Windows has no implementation | M7 |
 | No app-level log file — llm-manager has no persistent diagnostic log of its own; failures are silent or lost on restart | M7 |
 | HTML scraping breaks on JS-rendered ollama.com pages | M10 |
-| VRAM `params × 0.6 GB` heuristic is ±30% accurate | M10 (index) / ongoing |
+| VRAM `params × 0.6 GB` heuristic is ±30% accurate | M11 (index) / ongoing |
 | LiteLLM admin UI requires PostgreSQL | M5 |
 | No Ollama version check on startup — CUDA failures surface as cryptic banners | M4 |
 | No mid-pull resume — bulk queue restarts from scratch on cancel | M3 |
@@ -552,8 +607,9 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | 6 — Distribution Packages | v0.7.0 | .deb, .dmg, .msi, Flatpak | ✅ |
 | 7 — Application Shell & Embedded Console | v0.8.0 | Embedded console, stdin input bar, menu bar, Settings window, component management | ✅ |
 | 8 — GUI Module Split + Multi-Backend Support | v0.9.0 | Module split + llama.cpp, vLLM, LM Studio, OpenAI-compat | ✅ |
-| 9 — MCP Server Management | v0.10.0 | Health checks, auto-discover | todo |
-| 10 — Model Routing and VRAM Policies | v0.11.0 | Routing rules, eviction, index | todo |
-| 11 — OS Integration | v0.12.0 | Tray, autostart, Wayland | todo |
-| 12 — Auto-Update and Release Gates | v0.13.0 | Self-update, CI pipeline | todo |
-| 13 — v1.0 Production Readiness | v1.0.0 | QA, plugin API, docs complete | todo |
+| 9 — Split GGUF Download and llama.cpp Backend | v0.10.0 | Multi-shard HF download, llama-server integration | todo |
+| 10 — MCP Server Management | v0.11.0 | Health checks, auto-discover | todo |
+| 11 — Model Routing and VRAM Policies | v0.12.0 | Routing rules, eviction, index | todo |
+| 12 — OS Integration | v0.13.0 | Tray, autostart, Wayland | todo |
+| 13 — Auto-Update and Release Gates | v0.14.0 | Self-update, CI pipeline | todo |
+| 14 — v1.0 Production Readiness | v1.0.0 | QA, plugin API, docs complete | todo |
