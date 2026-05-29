@@ -67,6 +67,7 @@ impl LLMManagerApp {
                 ("Python venv", &health.venv_python, true),
                 ("LiteLLM", &health.litellm, true),
                 ("Ollama", &health.ollama, false),
+                ("llama-server", &health.llama_server, false),
             ];
             egui::Grid::new("components_grid")
                 .num_columns(4)

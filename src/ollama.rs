@@ -1173,4 +1173,40 @@ mod tests {
         assert_eq!(shard_index("model-Q5_K_S-00003-of-00003.gguf"), 3);
         assert_eq!(shard_index("model-Q4_K_M.gguf"), 0); // not a shard
     }
+
+    #[test]
+    fn split_manifest_round_trips_through_json() {
+        let manifest = SplitManifest {
+            model_id: "unsloth/Qwen3-Coder-Next-GGUF".to_string(),
+            quant: "Q5_K_S".to_string(),
+            total_bytes: 15_000_000_000,
+            parts: vec![
+                ManifestPart {
+                    rfilename: "model-Q5_K_S-00001-of-00003.gguf".to_string(),
+                    size_bytes: 5_000_000_000,
+                    done: true,
+                },
+                ManifestPart {
+                    rfilename: "model-Q5_K_S-00002-of-00003.gguf".to_string(),
+                    size_bytes: 5_000_000_000,
+                    done: false,
+                },
+                ManifestPart {
+                    rfilename: "model-Q5_K_S-00003-of-00003.gguf".to_string(),
+                    size_bytes: 5_000_000_000,
+                    done: false,
+                },
+            ],
+        };
+
+        let json = serde_json::to_string_pretty(&manifest).unwrap();
+        let restored: SplitManifest = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.model_id, manifest.model_id);
+        assert_eq!(restored.quant, manifest.quant);
+        assert_eq!(restored.total_bytes, 15_000_000_000);
+        assert_eq!(restored.parts.len(), 3);
+        assert!(restored.parts[0].done);
+        assert!(!restored.parts[1].done);
+    }
 }

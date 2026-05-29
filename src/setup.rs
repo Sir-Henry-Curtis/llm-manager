@@ -34,6 +34,8 @@ pub struct ComponentStatus {
     pub venv_python: ComponentInfo,
     pub litellm: ComponentInfo,
     pub ollama: ComponentInfo,
+    /// llama-server (llama.cpp HTTP server) — optional, only needed for split GGUFs.
+    pub llama_server: ComponentInfo,
 }
 
 impl ComponentStatus {
@@ -45,7 +47,8 @@ impl ComponentStatus {
         self.uv.is_ok && self.venv_python.is_ok && self.litellm.is_ok
     }
 
-    /// Names of every component (including Ollama) that is not ok.
+    /// Names of required components that are missing (Ollama and llama-server
+    /// are optional so they are not included).
     pub fn missing(&self) -> Vec<&str> {
         let mut v = Vec::new();
         if !self.uv.is_ok {
@@ -72,6 +75,7 @@ pub fn component_status() -> ComponentStatus {
         venv_python: check_venv_python_component(),
         litellm: check_litellm_component(),
         ollama: check_ollama_component(),
+        llama_server: check_llama_server_component(),
     }
 }
 
@@ -157,6 +161,19 @@ fn check_ollama_component() -> ComponentInfo {
     } else {
         String::new()
     };
+    ComponentInfo { is_ok, version }
+}
+
+fn check_llama_server_component() -> ComponentInfo {
+    // Check the bundled path first, then fall back to PATH.
+    let bundled = data_dir().join("bin").join(exe("llama-server"));
+    let cmd: std::path::PathBuf = if bundled.exists() {
+        bundled
+    } else {
+        std::path::PathBuf::from(exe("llama-server"))
+    };
+    let version = version_of(&cmd, "--version");
+    let is_ok = !version.is_empty();
     ComponentInfo { is_ok, version }
 }
 

@@ -452,6 +452,7 @@ pub(crate) fn start_component_check(state: Arc<Mutex<GuiState>>, ctx: egui::Cont
             ("Python venv", &health.venv_python),
             ("LiteLLM", &health.litellm),
             ("Ollama", &health.ollama),
+            ("llama-server", &health.llama_server),
         ];
         for (name, info) in rows {
             let mark = if info.is_ok { "✓" } else { "✗" };
@@ -495,6 +496,7 @@ pub(crate) fn start_startup_checks(
                 ("Python venv", &health.venv_python),
                 ("LiteLLM", &health.litellm),
                 ("Ollama", &health.ollama),
+                ("llama-server", &health.llama_server),
             ];
             for (name, info) in rows {
                 let mark = if info.is_ok { "✓" } else { "✗" };
@@ -539,7 +541,91 @@ pub(crate) fn start_startup_checks(
             }
         }
         ctx.request_repaint();
+
+        // ── Phase 3: resume interrupted split downloads ───────────────────────
+        resume_incomplete_split_downloads(Arc::clone(&state), ctx.clone(), &cfg);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Split GGUF resume on startup
+// ---------------------------------------------------------------------------
+
+/// Scan {data_dir}/models/ for incomplete manifests and restart the download
+/// thread for any that have a matching ModelConfig entry.
+fn resume_incomplete_split_downloads(
+    state: Arc<Mutex<GuiState>>,
+    ctx: egui::Context,
+    cfg: &AppConfig,
+) {
+    let models_root = crate::config::data_dir().join("models");
+    let Ok(outer) = std::fs::read_dir(&models_root) else {
+        return;
+    };
+    for entry in outer.flatten() {
+        let Ok(inner) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for quant_entry in inner.flatten() {
+            let manifest_path = quant_entry.path().join(".manifest.json");
+            if !manifest_path.exists() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<ollama::SplitManifest>(&text) else {
+                continue;
+            };
+            // Skip if all shards are already done.
+            if manifest.parts.iter().all(|p| p.done) {
+                continue;
+            }
+            // Find the matching config entry (LlamaCpp backend with model_path
+            // inside this quant directory).
+            let target_dir = quant_entry.path();
+            let model_name = {
+                let s = state.lock().unwrap();
+                s.models.iter().find(|m| {
+                    m.backend == crate::config::BackendType::LlamaCpp
+                        && cfg.models.iter().any(|c| {
+                            c.name == m.name
+                                && c.model_path.as_ref().map(|p| {
+                                    p.parent().map(|pp| pp == target_dir).unwrap_or(false)
+                                }).unwrap_or(false)
+                        })
+                }).map(|m| m.name.clone())
+            };
+            let Some(model_name) = model_name else {
+                continue;
+            };
+            // Reconstruct the pull request from the manifest.
+            let group = ollama::HfFileSplit {
+                quant: manifest.quant.clone(),
+                parts: manifest.parts.iter().map(|p| ollama::HfFile {
+                    rfilename: p.rfilename.clone(),
+                    size_bytes: p.size_bytes,
+                }).collect(),
+                total_bytes: manifest.total_bytes,
+                shard_count: manifest.parts.len() as u32,
+            };
+            let req = SplitPullRequest {
+                model_id: manifest.model_id.clone(),
+                group,
+            };
+            state.lock().unwrap().console.push_line(format!(
+                "  ↻ Resuming split download: {} ({})",
+                model_name, manifest.quant
+            ));
+            start_split_pull_thread(
+                Arc::clone(&state),
+                ctx.clone(),
+                model_name,
+                req,
+                target_dir,
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
