@@ -5,6 +5,7 @@
 use crate::config::{data_dir, AppConfig};
 use crate::{backends, gpu, health, ollama, process, setup, stats};
 use process::process_alive;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use super::{
     BackendHealth, GuiState, HfResultEntry, ModelStatus, PgSetupState, PullRequest,
-    SearchResultEntry, OLLAMA_DEFAULT_BASE,
+    SearchResultEntry, SplitPullRequest, OLLAMA_DEFAULT_BASE,
 };
 
 // ---------------------------------------------------------------------------
@@ -300,6 +301,133 @@ pub(crate) fn start_pull_thread(state: Arc<Mutex<GuiState>>, ctx: egui::Context,
         } else {
             ctx.request_repaint();
         }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Split GGUF download thread
+// ---------------------------------------------------------------------------
+
+/// Download all shards of a split GGUF in order, updating the model card's
+/// Pulling state after each chunk, writing a manifest for resume support, and
+/// setting the model Available (with size_bytes populated) on completion.
+pub(crate) fn start_split_pull_thread(
+    state: Arc<Mutex<GuiState>>,
+    ctx: egui::Context,
+    model_name: String,
+    req: SplitPullRequest,
+    target_dir: PathBuf,
+) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut s = state.lock().unwrap();
+        s.active_pull_name = Some(model_name.clone());
+        s.active_cancel = Some(Arc::clone(&cancel));
+        if let Some(m) = s.models.iter_mut().find(|m| m.name == model_name) {
+            m.status = ModelStatus::Pulling {
+                fraction: 0.0,
+                text: format!("Preparing shard 1/{}", req.group.shard_count),
+            };
+        }
+    }
+    ctx.request_repaint();
+
+    let cancel_thread = Arc::clone(&cancel);
+    thread::spawn(move || {
+        let manifest_path = target_dir.join(".manifest.json");
+        let total_bytes = req.group.total_bytes;
+
+        // Load existing manifest for resume, or build a fresh one.
+        let mut manifest = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<ollama::SplitManifest>(&s).ok())
+            .unwrap_or_else(|| ollama::SplitManifest {
+                model_id: req.model_id.clone(),
+                quant: req.group.quant.clone(),
+                total_bytes,
+                parts: req.group.parts.iter().map(|f| ollama::ManifestPart {
+                    rfilename: f.rfilename.clone(),
+                    size_bytes: f.size_bytes,
+                    done: false,
+                }).collect(),
+            });
+
+        let mut base_received: u64 = manifest.parts.iter()
+            .filter(|p| p.done)
+            .map(|p| p.size_bytes)
+            .sum();
+
+        let result: Result<(), anyhow::Error> = (|| {
+            for i in 0..manifest.parts.len() {
+                if manifest.parts[i].done {
+                    continue;
+                }
+                let shard_path = target_dir.join(&manifest.parts[i].rfilename);
+                let shard_num = i + 1;
+                let shard_count = req.group.shard_count as usize;
+                let part_size = manifest.parts[i].size_bytes;
+                let base = base_received;
+
+                let state2 = Arc::clone(&state);
+                let ctx2 = ctx.clone();
+                let name2 = model_name.clone();
+                let model_id = req.model_id.clone();
+                let rfilename = manifest.parts[i].rfilename.clone();
+
+                ollama::download_hf_shard(
+                    &model_id,
+                    &rfilename,
+                    &shard_path,
+                    &cancel_thread,
+                    move |bytes| {
+                        let frac = (base + bytes) as f32 / total_bytes as f32;
+                        let mut s = state2.lock().unwrap();
+                        if let Some(m) = s.models.iter_mut().find(|m| m.name == name2) {
+                            m.status = ModelStatus::Pulling {
+                                fraction: frac.min(1.0),
+                                text: format!("Shard {}/{}", shard_num, shard_count),
+                            };
+                        }
+                        drop(s);
+                        ctx2.request_repaint();
+                    },
+                )?;
+
+                base_received += part_size;
+                manifest.parts[i].done = true;
+                if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+                    let _ = std::fs::write(&manifest_path, json);
+                }
+            }
+            Ok(())
+        })();
+
+        let cancelled = cancel_thread.load(Ordering::Relaxed);
+        let new_status = match result {
+            Ok(()) => ModelStatus::Available,
+            Err(_) if cancelled => ModelStatus::NotFound,
+            Err(ref e) => ModelStatus::PullError(e.to_string()),
+        };
+        let error_msg = if let ModelStatus::PullError(ref msg) = new_status {
+            Some(format!("ERROR downloading '{}': {}", model_name, msg))
+        } else {
+            None
+        };
+
+        let mut s = state.lock().unwrap();
+        s.active_pull_name = None;
+        s.active_cancel = None;
+        if let Some(m) = s.models.iter_mut().find(|m| m.name == model_name) {
+            if matches!(new_status, ModelStatus::Available) {
+                m.size_bytes = total_bytes;
+            }
+            m.status = new_status;
+        }
+        if let Some(msg) = error_msg {
+            s.console.push_line(msg);
+        }
+        drop(s);
+        ctx.request_repaint();
     });
 }
 

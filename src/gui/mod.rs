@@ -94,6 +94,14 @@ pub struct PullRequest {
     pub ollama_base: String,
 }
 
+/// Request to download a split GGUF and configure a llama.cpp backend entry.
+#[derive(Debug, Clone)]
+pub struct SplitPullRequest {
+    /// HuggingFace model ID, e.g. `"unsloth/Qwen3-Coder-Next-GGUF"`.
+    pub model_id: String,
+    pub group: ollama::HfFileSplit,
+}
+
 /// Online/latency status for a non-Ollama backend server, polled each cycle.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BackendHealth {
@@ -184,6 +192,7 @@ pub struct GuiState {
     pub pending_cpu_warning: Option<(String, String)>, // (model_name, tag) → opens modal
     pub pending_remove: Option<String>,        // display_name → remove from config
     pub pending_remove_mcp: Option<String>,    // mcp server name → remove from config
+    pub pending_split_download: Option<SplitPullRequest>, // split GGUF download request
     // HuggingFace Hub
     pub hf_search_query: String,
     pub hf_search_trigger: bool,
@@ -274,6 +283,7 @@ impl GuiState {
             pending_cpu_warning: None,
             pending_remove: None,
             pending_remove_mcp: None,
+            pending_split_download: None,
             hf_search_query: String::new(),
             hf_search_trigger: false,
             hf_search_results: Vec::new(),
@@ -671,6 +681,11 @@ impl eframe::App for LLMManagerApp {
         let pending_remove_mcp = self.state.lock().unwrap().pending_remove_mcp.take();
         if let Some(name) = pending_remove_mcp {
             self.do_remove_mcp_server(name);
+        }
+
+        let pending_split = self.state.lock().unwrap().pending_split_download.take();
+        if let Some(req) = pending_split {
+            self.do_start_split_download(ctx.clone(), req);
         }
 
         // Promote any new CPU-warning request into the modal field

@@ -1,6 +1,7 @@
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::BufRead;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -683,6 +684,80 @@ pub fn hf_short_name(model_id: &str) -> String {
     repo.trim_end_matches("-GGUF")
         .trim_end_matches("-gguf")
         .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Split GGUF download
+// ---------------------------------------------------------------------------
+
+/// Persisted state for an in-progress or completed split download.
+/// Written to `.manifest.json` inside the shard directory after each
+/// shard completes so interrupted downloads can resume from where they left off.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SplitManifest {
+    pub model_id: String,
+    pub quant: String,
+    pub total_bytes: u64,
+    pub parts: Vec<ManifestPart>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ManifestPart {
+    pub rfilename: String,
+    pub size_bytes: u64,
+    pub done: bool,
+}
+
+/// Local directory for storing the shards of one quant variant.
+/// `{data_dir}/models/{sanitized_model_id}/{quant}/`
+pub fn split_download_dir(data_dir: &Path, model_id: &str, quant: &str) -> PathBuf {
+    let safe_id = model_id.replace('/', "_");
+    data_dir.join("models").join(safe_id).join(quant)
+}
+
+/// Download one GGUF shard from the HuggingFace CDN with streaming progress.
+/// `on_progress` receives the number of bytes received so far for this shard.
+pub fn download_hf_shard<F>(
+    model_id: &str,
+    rfilename: &str,
+    dest: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(u64),
+{
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let url = format!(
+        "https://huggingface.co/{}/resolve/main/{}",
+        model_id, rfilename
+    );
+    let mut response = client(7200).get(&url).send()?.error_for_status()?;
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::File::create(dest)?;
+    let mut received: u64 = 0;
+    let mut buf = vec![0u8; 65536]; // 64 KB chunks
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(dest); // clean up partial file
+            return Err(anyhow::anyhow!("cancelled"));
+        }
+        let n = response.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        received += n as u64;
+        on_progress(received);
+    }
+    Ok(())
 }
 
 /// Format a download count for display: 1_234_567 → "1.2M", 45_000 → "45K".

@@ -1,15 +1,16 @@
 //! All `do_*` action methods — background-thread launchers for proxy lifecycle,
 //! model downloads, size switches, and key rotation.
 
-use crate::config::{config_path, AppConfig, BackendType, ModelConfig};
+use crate::config::{config_path, data_dir, AppConfig, BackendType, ModelConfig};
 use crate::{database, health, ollama, process, setup};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use super::{
-    background::{start_component_check, start_pull_thread},
-    LLMManagerApp, ModelStatus, ModelUiState, PgSetupState, PullRequest, OLLAMA_DEFAULT_BASE,
+    background::{start_component_check, start_pull_thread, start_split_pull_thread},
+    LLMManagerApp, ModelStatus, ModelUiState, PgSetupState, PullRequest, SplitPullRequest,
+    OLLAMA_DEFAULT_BASE,
 };
 
 impl LLMManagerApp {
@@ -389,6 +390,7 @@ impl LLMManagerApp {
             size_hint: String::new(),
             backend: backend.clone(),
             api_key: api_key.clone(),
+            model_path: None,
         });
         if let Err(e) = self.config.save(&config_path()) {
             self.state
@@ -570,5 +572,80 @@ impl LLMManagerApp {
             let _ = ollama::unload_model(&ollama_base, &ollama_model);
             ctx.request_repaint();
         });
+    }
+
+    // ── Split GGUF download ────────────────────────────────────────────────────
+
+    /// Add a llama.cpp ModelConfig entry and start downloading all shards.
+    /// The model card appears immediately in the Configured panel with a
+    /// Pulling progress bar; on completion the status flips to Available.
+    pub(super) fn do_start_split_download(
+        &mut self,
+        ctx: egui::Context,
+        req: SplitPullRequest,
+    ) {
+        // Deduplicate display name
+        let short = ollama::hf_short_name(&req.model_id);
+        let display_name = if !self.config.models.iter().any(|m| m.name == short) {
+            short.clone()
+        } else {
+            format!("{}-{}", short, req.group.quant)
+        };
+
+        let target_dir =
+            ollama::split_download_dir(&data_dir(), &req.model_id, &req.group.quant);
+        let first_shard_path = req
+            .group
+            .parts
+            .first()
+            .map(|f| target_dir.join(&f.rfilename));
+
+        let cfg = ModelConfig {
+            name: display_name.clone(),
+            ollama_model: format!("{}:{}", short, req.group.quant),
+            ollama_base: "http://localhost:8080".to_string(),
+            backend: BackendType::LlamaCpp,
+            size_hint: format!("{:.1} GB", req.group.size_gb()),
+            model_path: first_shard_path,
+            ..Default::default()
+        };
+
+        self.config.models.push(cfg);
+        if let Err(e) = self.config.save(&config_path()) {
+            self.state
+                .lock()
+                .unwrap()
+                .console
+                .push_line(format!("✗ Failed to save config: {e}"));
+            self.config.models.pop();
+            return;
+        }
+
+        {
+            let mut s = self.state.lock().unwrap();
+            s.models.push(ModelUiState {
+                name: display_name.clone(),
+                ollama_model: format!("{}:{}", short, req.group.quant),
+                ollama_base: "http://localhost:8080".to_string(),
+                backend: BackendType::LlamaCpp,
+                description: String::new(),
+                size_hint: format!("{:.1} GB", req.group.size_gb()),
+                status: ModelStatus::Unknown,
+                size_bytes: 0,
+                digest: String::new(),
+                update_available: None,
+                update_check_started: false,
+                available_tags: None,
+                tags_loading: false,
+            });
+        }
+
+        start_split_pull_thread(
+            Arc::clone(&self.state),
+            ctx,
+            display_name,
+            req,
+            target_dir,
+        );
     }
 }

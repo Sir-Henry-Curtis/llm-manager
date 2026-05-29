@@ -980,11 +980,24 @@ impl LLMManagerApp {
                             for group in visible {
                                 let label =
                                     format!("{} ×{}", group.quant, group.shard_count);
-                                super::pill(ui, &label, false).on_hover_text(format!(
-                                    "~{:.1} GB total ({} shards) — requires llama.cpp",
+                                let (resp, clicked) =
+                                    super::pill_button(ui, &label, false);
+                                resp.on_hover_text(format!(
+                                    "~{:.1} GB total ({} shards) — download via llama.cpp",
                                     group.size_gb(),
-                                    group.shard_count
+                                    group.shard_count,
                                 ));
+                                if clicked {
+                                    self.state.lock().unwrap().pending_split_download =
+                                        Some(super::SplitPullRequest {
+                                            model_id: entry
+                                                .model
+                                                .model_id
+                                                .trim_start_matches("hf.co/")
+                                                .to_string(),
+                                            group: group.clone(),
+                                        });
+                                }
                             }
                         });
                     }

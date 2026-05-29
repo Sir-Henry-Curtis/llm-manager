@@ -190,6 +190,10 @@ pub struct ModelConfig {
     /// Leave `None` for Ollama (the app-level `master_key` is used instead).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Absolute path to the first model shard for llama.cpp backends.
+    /// Set automatically after a split GGUF download completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<std::path::PathBuf>,
 }
 
 fn default_ollama_base() -> String {
@@ -581,6 +585,7 @@ mod tests {
             size_hint: String::new(),
             backend: BackendType::LlamaCpp,
             api_key: None,
+            model_path: None,
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -607,6 +612,7 @@ mod tests {
             size_hint: String::new(),
             backend: BackendType::OpenAiCompat,
             api_key: None,
+            model_path: None,
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -627,6 +633,7 @@ mod tests {
             size_hint: String::new(),
             backend: BackendType::VLlm,
             api_key: Some("sk-my-vllm-key".into()),
+            model_path: None,
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
