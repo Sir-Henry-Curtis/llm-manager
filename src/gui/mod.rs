@@ -881,25 +881,30 @@ fn pill_color(too_large: bool) -> Color32 {
 fn pill(ui: &mut egui::Ui, label: &str, too_large: bool) -> egui::Response {
     let color = pill_color(too_large);
     let text = RichText::new(label).small().color(Color32::WHITE);
+    // sense::hover() only — not clickable, no selection change on mouse-over
     ui.add(
         egui::Button::new(text)
             .fill(color)
-            .corner_radius(egui::CornerRadius::same(10)),
+            .corner_radius(egui::CornerRadius::same(10))
+            .sense(egui::Sense::hover()),
     )
 }
 
 fn pill_selected(ui: &mut egui::Ui, label: &str, too_large: bool) -> egui::Response {
     let base = pill_color(too_large);
     let color = Color32::from_rgb(
-        (base.r() as u16 + 60).min(255) as u8,
-        (base.g() as u16 + 60).min(255) as u8,
-        (base.b() as u16 + 60).min(255) as u8,
+        (base.r() as u16 + 50).min(255) as u8,
+        (base.g() as u16 + 50).min(255) as u8,
+        (base.b() as u16 + 50).min(255) as u8,
     );
     let text = RichText::new(label).small().color(Color32::WHITE).strong();
+    // White border indicates this size is currently selected
     ui.add(
         egui::Button::new(text)
             .fill(color)
-            .corner_radius(egui::CornerRadius::same(10)),
+            .stroke(egui::Stroke::new(1.5, Color32::WHITE))
+            .corner_radius(egui::CornerRadius::same(10))
+            .sense(egui::Sense::hover()),
     )
 }
 
@@ -911,8 +916,9 @@ fn pill_button(ui: &mut egui::Ui, label: &str, too_large: bool) -> (egui::Respon
             .fill(color)
             .corner_radius(egui::CornerRadius::same(10)),
     );
-    let hovered = resp.hovered();
-    (resp, hovered)
+    // clicked(), not hovered() — hover must never change selection
+    let clicked = resp.clicked();
+    (resp, clicked)
 }
 
 fn parse_size_hint_gb(hint: &str) -> Option<f32> {
