@@ -1,7 +1,6 @@
 use anyhow::Result;
 use serde::Deserialize;
 use std::io::BufRead;
-use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -382,18 +381,6 @@ pub fn unload_model(base: &str, model: &str) -> Result<()> {
     Ok(())
 }
 
-/// Returns the directory where Ollama stores model blobs.
-/// Respects the OLLAMA_MODELS env var; falls back to the platform default.
-pub fn models_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("OLLAMA_MODELS") {
-        return PathBuf::from(p);
-    }
-    if let Some(home) = dirs::home_dir() {
-        home.join(".ollama").join("models")
-    } else {
-        PathBuf::from(".ollama/models")
-    }
-}
 
 /// Fetch the short description for a model from its ollama.com library page.
 /// Returns `None` if the page is unreachable or has no description meta tag.

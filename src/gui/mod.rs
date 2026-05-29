@@ -544,7 +544,7 @@ impl eframe::App for LLMManagerApp {
         // handle.  This sidesteps egui's internal TopBottomPanel resize state
         // (stored in data_temp) which was being reset on every central-panel
         // content change, causing the console to snap back to 200 px.
-        let screen_h = ctx.screen_rect().height();
+        let screen_h = ctx.input(|i| i.viewport().inner_rect).map_or(600.0, |r| r.height());
         let clamped_h = self.console_panel_height.clamp(120.0, screen_h * 0.75);
         self.console_panel_height = clamped_h;
 
@@ -867,16 +867,6 @@ fn draw_sparkline(ui: &mut egui::Ui, latencies: &[f64], width: f32, height: f32)
     let stroke = egui::Stroke::new(1.5, Color32::from_rgb(80, 160, 240));
     for w in points.windows(2) {
         ui.painter().line_segment([w[0], w[1]], stroke);
-    }
-}
-
-fn format_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}K", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
     }
 }
 

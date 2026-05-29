@@ -113,9 +113,14 @@ pub struct RequestRecord {
 #[derive(Debug, Clone, Default)]
 pub struct ModelStats {
     pub requests: u64,
+    // Captured by the log parser; available for future display panels.
+    #[allow(dead_code)]
     pub tokens_in: u64,
+    #[allow(dead_code)]
     pub tokens_out: u64,
     pub latency_p50_ms: f64,
+    // Captured by the log parser; available for future display panels.
+    #[allow(dead_code)]
     pub latency_p95_ms: f64,
     /// Last ≤50 latencies in insertion order, used for the sparkline.
     pub recent_latencies: Vec<f64>,
