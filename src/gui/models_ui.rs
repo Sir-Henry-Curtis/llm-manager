@@ -208,7 +208,7 @@ impl LLMManagerApp {
 
                 ui.add_space(4.0);
                 for entry in &ollama_results {
-                    self.draw_registry_card(ui, entry, gpu_info, false);
+                    self.draw_registry_card(ui, entry, gpu_info);
                     ui.add_space(4.0);
                 }
                 for entry in &hf_results {
@@ -275,7 +275,7 @@ impl LLMManagerApp {
         }
 
         for entry in fitting {
-            self.draw_registry_card(ui, entry, gpu_info, true);
+            self.draw_registry_card(ui, entry, gpu_info);
             ui.add_space(4.0);
         }
     }
@@ -285,7 +285,6 @@ impl LLMManagerApp {
         ui: &mut egui::Ui,
         entry: &SearchResultEntry,
         gpu_info: &Option<gpu::GpuInfo>,
-        gpu_only_tags: bool,
     ) {
         let gpu_total_mb = gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(u64::MAX);
 
@@ -385,7 +384,7 @@ impl LLMManagerApp {
                                 let too_large = gpu_info
                                     .as_ref()
                                     .is_some_and(|g| vram_gb.is_some_and(|v| g.too_large(v)));
-                                if gpu_only_tags && too_large {
+                                if too_large {
                                     continue;
                                 }
                                 let full_tag = format!("{}:{}", entry.model.name, tag);
@@ -394,24 +393,15 @@ impl LLMManagerApp {
                                     let resp = super::pill(ui, tag, false);
                                     resp.on_hover_text("Already in your configured models");
                                 } else {
-                                    let (resp, clicked) = super::pill_button(ui, tag, too_large);
-                                    if too_large {
-                                        resp.on_hover_text(
-                                            "Too large for GPU — add anyway, then download from the model card",
-                                        );
-                                    } else if let Some(gb) = vram_gb {
+                                    let (resp, clicked) = super::pill_button(ui, tag, false);
+                                    if let Some(gb) = vram_gb {
                                         resp.on_hover_text(format!(
                                             "~{gb:.1} GB VRAM — click to add"
                                         ));
                                     }
                                     if clicked {
-                                        if too_large {
-                                            self.state.lock().unwrap().pending_cpu_warning =
-                                                Some((entry.model.name.clone(), tag.clone()));
-                                        } else {
-                                            self.state.lock().unwrap().pending_add =
-                                                Some((entry.model.name.clone(), tag.clone()));
-                                        }
+                                        self.state.lock().unwrap().pending_add =
+                                            Some((entry.model.name.clone(), tag.clone()));
                                     }
                                 }
                             }
@@ -597,7 +587,10 @@ impl LLMManagerApp {
                                                 r.on_hover_text(format!("~{gb:.1} GB VRAM (current)"));
                                             }
                                         } else {
-                                            let (r, clicked) = super::pill_button(ui, tag, too_large);
+                                            if too_large {
+                                                continue;
+                                            }
+                                            let (r, clicked) = super::pill_button(ui, tag, false);
                                             if let Some(gb) = vram_gb {
                                                 r.on_hover_text(format!("~{gb:.1} GB VRAM — click to select"));
                                             }
@@ -927,33 +920,23 @@ impl LLMManagerApp {
                             for file in files.iter() {
                                 let quant = file.quant_label();
                                 let fits = (file.size_gb() * 1024.0) as u64 <= gpu_total_mb;
-                                let too_large = gpu_info.is_some() && !fits;
+                                if gpu_info.is_some() && !fits {
+                                    continue;
+                                }
                                 let ollama_tag = format!("{}:{}", hf_prefix, quant);
                                 let added = super::already_configured(&self.config, &ollama_tag);
                                 if added {
                                     super::pill(ui, &quant, false)
                                         .on_hover_text("Already in your configured models");
                                 } else {
-                                    let (resp, clicked) = super::pill_button(ui, &quant, too_large);
-                                    if too_large {
-                                        resp.on_hover_text(format!(
-                                            "~{:.1} GB — too large for GPU. Add anyway, then download from the model card.",
-                                            file.size_gb()
-                                        ));
-                                    } else {
-                                        resp.on_hover_text(format!(
-                                            "~{:.1} GB — click to add",
-                                            file.size_gb()
-                                        ));
-                                    }
+                                    let (resp, clicked) = super::pill_button(ui, &quant, false);
+                                    resp.on_hover_text(format!(
+                                        "~{:.1} GB — click to add",
+                                        file.size_gb()
+                                    ));
                                     if clicked {
-                                        if too_large {
-                                            self.state.lock().unwrap().pending_cpu_warning =
-                                                Some((hf_prefix.clone(), quant));
-                                        } else {
-                                            self.state.lock().unwrap().pending_add =
-                                                Some((hf_prefix.clone(), quant));
-                                        }
+                                        self.state.lock().unwrap().pending_add =
+                                            Some((hf_prefix.clone(), quant));
                                     }
                                 }
                             }
