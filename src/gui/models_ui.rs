@@ -380,7 +380,7 @@ impl LLMManagerApp {
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
                         if let Some(tags) = &entry.tags {
-                            for tag in tags.iter().take(6) {
+                            for tag in tags.iter() {
                                 let vram_gb = ollama::estimate_vram_gb(tag);
                                 let too_large = gpu_info
                                     .as_ref()
@@ -584,7 +584,7 @@ impl LLMManagerApp {
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let mut current_shown = false;
-                                    for tag in tags.iter().filter(|t| t.as_str() != "latest").take(8) {
+                                    for tag in tags.iter().filter(|t| t.as_str() != "latest") {
                                         let vram_gb = ollama::estimate_vram_gb(tag);
                                         let too_large = gpu_info.as_ref().is_some_and(|g| {
                                             vram_gb.is_some_and(|v| g.too_large(v))
@@ -646,8 +646,21 @@ impl LLMManagerApp {
                     );
                 }
 
-                // ── Row 5: action buttons (right-aligned) ─────────────────────
+                // ── Row 5: description (1 line) ───────────────────────────────
+                if !model.description.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&model.description)
+                                .size(11.0)
+                                .color(Color32::from_rgb(180, 180, 190)),
+                        )
+                        .truncate(),
+                    );
+                }
+
+                // ── Row 6: action buttons (right-aligned, single row height) ──
                 ui.add_space(2.0);
+                ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     match &model.status {
                         ModelStatus::Available => {
@@ -712,9 +725,9 @@ impl LLMManagerApp {
                         }
                         _ => {}
                     }
-                });
+                }); }); // with_layout + horizontal
 
-                // ── Row 6: stats + sparkline ───────────────────────────────────
+                // ── Row 7: stats + sparkline ───────────────────────────────────
                 let stats_opt = {
                     let s = self.state.lock().unwrap();
                     s.model_stats.get(&model.name).cloned()
@@ -867,24 +880,52 @@ impl LLMManagerApp {
                     });
                 });
 
-                // ── Row 2: download count ────────────────────────────────────
-                if entry.model.downloads > 0 {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} downloads",
-                            ollama::format_downloads(entry.model.downloads)
-                        ))
-                        .small()
-                        .color(Color32::from_rgb(120, 120, 135)),
-                    );
+                // ── Row 2: size range + download count ───────────────────────
+                {
+                    let dim = Color32::from_rgb(140, 140, 150);
+                    ui.horizontal(|ui| {
+                        // Size range derived from files
+                        match &entry.files {
+                            Some(files) if !files.is_empty() => {
+                                let mut sizes: Vec<f32> =
+                                    files.iter().map(|f| f.size_gb()).collect();
+                                sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                let info = if sizes.len() == 1 {
+                                    format!("{:.1} GB", sizes[0])
+                                } else {
+                                    format!(
+                                        "{:.1}–{:.1} GB · {} files",
+                                        sizes[0],
+                                        sizes[sizes.len() - 1],
+                                        sizes.len()
+                                    )
+                                };
+                                ui.label(RichText::new(info).size(11.0).color(dim));
+                            }
+                            None if entry.files_loading => {
+                                ui.add(egui::Spinner::new().size(10.0));
+                            }
+                            _ => {}
+                        }
+                        if entry.model.downloads > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "· {} downloads",
+                                    ollama::format_downloads(entry.model.downloads)
+                                ))
+                                .size(11.0)
+                                .color(dim),
+                            );
+                        }
+                    });
                 }
 
-                // ── Row 3: quant pills (max 5) ───────────────────────────────
+                // ── Row 3: quant pills (all, wrapped) ────────────────────────
                 if let Some(files) = &entry.files {
                     if !files.is_empty() {
                         ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| {
-                            for file in files.iter().take(5) {
+                            for file in files.iter() {
                                 let quant = file.quant_label();
                                 let fits = (file.size_gb() * 1024.0) as u64 <= gpu_total_mb;
                                 let too_large = gpu_info.is_some() && !fits;
