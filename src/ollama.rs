@@ -450,11 +450,41 @@ impl HfFile {
 
     /// `true` when this file is one shard of a multi-part split.
     /// Ollama cannot pull split GGUFs (ollama/ollama#5245).
-    /// Used by M9 shard-grouping code; allow dead_code until then.
     #[allow(dead_code)]
     pub fn is_split(&self) -> bool {
         is_split_gguf(&self.rfilename)
     }
+}
+
+/// A group of split GGUF shards that together form one quantization variant.
+/// llama.cpp loads all shards by passing only the first (`-00001-of-N`).
+#[derive(Debug, Clone, Default)]
+pub struct HfFileSplit {
+    /// Quantization label shared by all shards (e.g. `"Q5_K_S"`).
+    pub quant: String,
+    /// Shards in index order (`00001` → `0000N`). Used by the M9 download thread.
+    #[allow(dead_code)]
+    pub parts: Vec<HfFile>,
+    /// Sum of `size_bytes` across all shards.
+    pub total_bytes: u64,
+    /// Number of shards (equal to `parts.len()`).
+    pub shard_count: u32,
+}
+
+impl HfFileSplit {
+    pub fn size_gb(&self) -> f32 {
+        self.total_bytes as f32 / (1024.0 * 1024.0 * 1024.0)
+    }
+}
+
+/// Combined result from [`list_hf_repo_files`].
+#[derive(Debug, Default)]
+pub struct HfRepoInfo {
+    /// Single-file GGUFs that Ollama can pull directly, sorted by size.
+    pub files: Vec<HfFile>,
+    /// Multi-shard groups that require llama.cpp, sorted by total size.
+    pub split_groups: Vec<HfFileSplit>,
+    pub description: Option<String>,
 }
 
 /// Returns `true` for split-shard GGUF filenames like
@@ -562,16 +592,14 @@ fn parse_hf_models(json: &serde_json::Value) -> Result<Vec<HfModel>> {
         .collect())
 }
 
-/// List GGUF files in a HuggingFace repository, sorted by size ascending.
-/// Also returns the model's description from the model card, if present.
-pub fn list_hf_repo_files(model_id: &str) -> Result<(Vec<HfFile>, Option<String>)> {
+/// List GGUF files in a HuggingFace repository.
+/// Returns single-file GGUFs (Ollama-pullable) and split-shard groups
+/// (llama.cpp only) separately, plus the model card description.
+pub fn list_hf_repo_files(model_id: &str) -> Result<HfRepoInfo> {
     list_hf_repo_files_at("https://huggingface.co", model_id)
 }
 
-fn list_hf_repo_files_at(
-    hf_base: &str,
-    model_id: &str,
-) -> Result<(Vec<HfFile>, Option<String>)> {
+fn list_hf_repo_files_at(hf_base: &str, model_id: &str) -> Result<HfRepoInfo> {
     let json: serde_json::Value = client(15)
         .get(format!("{}/api/models/{}", hf_base, model_id))
         .query(&[("blobs", "true")])
@@ -590,27 +618,62 @@ fn list_hf_repo_files_at(
         .cloned()
         .unwrap_or_default();
 
-    let mut files: Vec<HfFile> = siblings
-        .iter()
-        .filter_map(|s| {
-            let name = s.get("rfilename")?.as_str()?;
-            if !name.ends_with(".gguf") {
-                return None;
-            }
-            // Skip split shards — Ollama cannot pull them (ollama/ollama#5245).
-            if is_split_gguf(name) {
-                return None;
-            }
-            let size = s.get("size").and_then(|sz| sz.as_u64()).unwrap_or(0);
-            Some(HfFile {
-                rfilename: name.to_string(),
-                size_bytes: size,
-            })
+    let mut singles: Vec<HfFile> = Vec::new();
+    let mut shards: Vec<HfFile> = Vec::new();
+
+    for s in &siblings {
+        let Some(name) = s.get("rfilename").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        if !name.ends_with(".gguf") {
+            continue;
+        }
+        let size = s.get("size").and_then(|sz| sz.as_u64()).unwrap_or(0);
+        let file = HfFile { rfilename: name.to_string(), size_bytes: size };
+        if is_split_gguf(name) {
+            shards.push(file);
+        } else {
+            singles.push(file);
+        }
+    }
+
+    singles.sort_by_key(|f| f.size_bytes);
+    let split_groups = group_split_shards(shards);
+
+    Ok(HfRepoInfo { files: singles, split_groups, description })
+}
+
+/// Extract the 1-based shard index from a split GGUF filename.
+/// `"model-Q5_K_S-00002-of-00003.gguf"` → `2`
+fn shard_index(name: &str) -> u32 {
+    let stem = name.trim_end_matches(".gguf");
+    stem.rfind("-of-")
+        .and_then(|of_pos| {
+            let before = &stem[..of_pos];
+            before.rfind('-').and_then(|dash| before[dash + 1..].parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Group raw shard files by quant label, sort shards within each group
+/// by index, and return groups sorted by total size ascending.
+fn group_split_shards(shards: Vec<HfFile>) -> Vec<HfFileSplit> {
+    use std::collections::HashMap;
+    let mut by_quant: HashMap<String, Vec<HfFile>> = HashMap::new();
+    for file in shards {
+        by_quant.entry(file.quant_label()).or_default().push(file);
+    }
+    let mut groups: Vec<HfFileSplit> = by_quant
+        .into_iter()
+        .map(|(quant, mut parts)| {
+            parts.sort_by_key(|f| shard_index(&f.rfilename));
+            let total_bytes = parts.iter().map(|f| f.size_bytes).sum();
+            let shard_count = parts.len() as u32;
+            HfFileSplit { quant, parts, total_bytes, shard_count }
         })
         .collect();
-
-    files.sort_by_key(|f| f.size_bytes);
-    Ok((files, description))
+    groups.sort_by_key(|g| g.total_bytes);
+    groups
 }
 
 /// Shorten a HF model_id to a display-friendly name.
@@ -985,11 +1048,54 @@ mod tests {
             )
             .create();
 
-        let (files, _desc) = list_hf_repo_files_at(&server.url(), "test/repo").unwrap();
-        assert_eq!(files.len(), 2);
+        let info = list_hf_repo_files_at(&server.url(), "test/repo").unwrap();
+        assert_eq!(info.files.len(), 2);
+        assert!(info.split_groups.is_empty());
         // sorted by size ascending
-        assert_eq!(files[0].rfilename, "model-Q4_K_M.gguf");
-        assert_eq!(files[1].rfilename, "model-Q8_0.gguf");
-        assert_eq!(files[0].quant_label(), "Q4_K_M");
+        assert_eq!(info.files[0].rfilename, "model-Q4_K_M.gguf");
+        assert_eq!(info.files[1].rfilename, "model-Q8_0.gguf");
+        assert_eq!(info.files[0].quant_label(), "Q4_K_M");
+    }
+
+    #[test]
+    fn list_hf_repo_files_groups_split_shards() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{
+                "description": "Large model repo",
+                "siblings": [
+                    {"rfilename": "model-Q4_K_M.gguf", "size": 4000000000},
+                    {"rfilename": "model-Q5_K_S-00001-of-00003.gguf", "size": 5000000000},
+                    {"rfilename": "model-Q5_K_S-00002-of-00003.gguf", "size": 5000000000},
+                    {"rfilename": "model-Q5_K_S-00003-of-00003.gguf", "size": 5000000000},
+                    {"rfilename": "README.md", "size": 1000}
+                ]
+            }"#)
+            .create();
+
+        let info = list_hf_repo_files_at(&server.url(), "test/big-repo").unwrap();
+        // Single-file GGUF goes into files
+        assert_eq!(info.files.len(), 1);
+        assert_eq!(info.files[0].rfilename, "model-Q4_K_M.gguf");
+        // Three shards are grouped into one HfFileSplit
+        assert_eq!(info.split_groups.len(), 1);
+        let g = &info.split_groups[0];
+        assert_eq!(g.quant, "Q5_K_S");
+        assert_eq!(g.shard_count, 3);
+        assert_eq!(g.total_bytes, 15_000_000_000);
+        // Shards sorted by index
+        assert_eq!(g.parts[0].rfilename, "model-Q5_K_S-00001-of-00003.gguf");
+        assert_eq!(g.parts[2].rfilename, "model-Q5_K_S-00003-of-00003.gguf");
+        assert_eq!(info.description.as_deref(), Some("Large model repo"));
+    }
+
+    #[test]
+    fn shard_index_extracts_correctly() {
+        assert_eq!(shard_index("model-Q5_K_S-00001-of-00003.gguf"), 1);
+        assert_eq!(shard_index("model-Q5_K_S-00003-of-00003.gguf"), 3);
+        assert_eq!(shard_index("model-Q4_K_M.gguf"), 0); // not a shard
     }
 }

@@ -141,6 +141,8 @@ pub struct SearchResultEntry {
 pub struct HfResultEntry {
     pub model: ollama::HfModel,
     pub files: Option<Vec<ollama::HfFile>>,
+    /// Split-shard groups (llama.cpp only); populated alongside `files`.
+    pub split_groups: Option<Vec<ollama::HfFileSplit>>,
     pub files_loading: bool,
 }
 

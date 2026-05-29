@@ -962,6 +962,33 @@ impl LLMManagerApp {
                     ui.add_space(4.0);
                     ui.add(egui::Spinner::new().size(12.0));
                 }
+
+                // ── Row 4: split-group pills (llama.cpp only) ────────────────
+                if let Some(groups) = &entry.split_groups {
+                    let visible: Vec<&ollama::HfFileSplit> = groups
+                        .iter()
+                        .filter(|g| {
+                            if gpu_info.is_none() {
+                                return true;
+                            }
+                            g.total_bytes / (1024 * 1024) <= gpu_total_mb
+                        })
+                        .collect();
+                    if !visible.is_empty() {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for group in visible {
+                                let label =
+                                    format!("{} ×{}", group.quant, group.shard_count);
+                                super::pill(ui, &label, false).on_hover_text(format!(
+                                    "~{:.1} GB total ({} shards) — requires llama.cpp",
+                                    group.size_gb(),
+                                    group.shard_count
+                                ));
+                            }
+                        });
+                    }
+                }
             });
         });
     }
@@ -983,6 +1010,7 @@ impl LLMManagerApp {
                     .map(|m| HfResultEntry {
                         model: m,
                         files: None,
+                        split_groups: None,
                         files_loading: true,
                     })
                     .collect();

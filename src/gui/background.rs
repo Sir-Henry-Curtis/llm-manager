@@ -179,8 +179,8 @@ pub(crate) fn fetch_hf_files_parallel(
                 .unwrap_or_default()
         };
         thread::spawn(move || {
-            let (files, description) =
-                ollama::list_hf_repo_files(&model_id).unwrap_or_default();
+            let info = ollama::list_hf_repo_files(&model_id)
+                .unwrap_or_default();
             let mut s = state2.lock().unwrap();
             let list = if popular {
                 &mut s.hf_popular
@@ -189,10 +189,11 @@ pub(crate) fn fetch_hf_files_parallel(
             };
             if let Some(entry) = list.get_mut(idx) {
                 if entry.model.model_id == model_id {
-                    entry.files = Some(files);
+                    entry.files = Some(info.files);
+                    entry.split_groups = Some(info.split_groups);
                     entry.files_loading = false;
                     if entry.model.description.is_none() {
-                        entry.model.description = description;
+                        entry.model.description = info.description;
                     }
                 }
             }
@@ -210,6 +211,7 @@ pub(super) fn start_hf_popular_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Con
             .map(|m| HfResultEntry {
                 model: m,
                 files: None,
+                split_groups: None,
                 files_loading: true,
             })
             .collect();
