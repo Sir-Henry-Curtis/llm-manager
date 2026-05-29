@@ -586,7 +586,7 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | Broken or partial installs are not detected on launch — the app silently fails or shows cryptic errors rather than offering to repair | M7 |
 | CPU % indicator shows zero on Windows — `read_cpu_stat()` is Linux-only; Windows has no implementation | M7 |
 | No app-level log file — llm-manager has no persistent diagnostic log of its own; failures are silent or lost on restart | M7 |
-| HTML scraping breaks on JS-rendered ollama.com pages | M10 |
+| HTML scraping breaks on JS-rendered ollama.com pages | M11 |
 | VRAM `params × 0.6 GB` heuristic is ±30% accurate | M11 (index) / ongoing |
 | LiteLLM admin UI requires PostgreSQL | M5 |
 | No Ollama version check on startup — CUDA failures surface as cryptic banners | M4 |
