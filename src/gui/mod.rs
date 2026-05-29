@@ -324,10 +324,9 @@ pub struct LLMManagerApp {
     pub(super) log_level_filter: LogLevel,
     pub(super) log_model_filter: String,
     pub(super) console_input: String,
-    // Console panel height — tracked manually so default_height stays current
-    // across repaints.  egui's internal PanelState can be evicted from the
-    // data_temp cache on certain state changes, causing it to fall back to a
-    // fixed default and visually shrink the panel.
+    // Console panel height — owned by us; the panel uses min_height==max_height
+    // so egui never auto-sizes it.  A drag strip drawn at the top of the panel
+    // content acts as the resize handle and updates this field directly.
     pub(super) console_panel_height: f32,
     // Console smart-scroll state
     pub(super) console_at_bottom: bool,
@@ -535,23 +534,46 @@ impl eframe::App for LLMManagerApp {
             ui.add_space(4.0);
         });
 
-        // ── Console bottom panel (always-visible, user-resizable) ────────────
-        // Pass our own tracked height as default_height every frame.  egui's
-        // internal PanelState lives in data_temp and can be evicted on state
-        // mutations (model loads, polling ticks), causing the panel to snap
-        // back to a fixed default.  By keeping default_height == last rendered
-        // height the panel always restores to the right size even after eviction.
-        let panel_resp = egui::TopBottomPanel::bottom("console_panel")
-            .resizable(true)
-            .min_height(120.0)
-            .default_height(self.console_panel_height)
+        // ── Console bottom panel (always-visible, manually resizable) ────────
+        // We own the height in self.console_panel_height and set it with both
+        // min_height and max_height so egui never auto-sizes the panel.  A
+        // custom drag strip at the top of the panel content acts as the resize
+        // handle.  This sidesteps egui's internal TopBottomPanel resize state
+        // (stored in data_temp) which was being reset on every central-panel
+        // content change, causing the console to snap back to 200 px.
+        let screen_h = ctx.screen_rect().height();
+        let clamped_h = self.console_panel_height.clamp(120.0, screen_h * 0.75);
+        self.console_panel_height = clamped_h;
+
+        egui::TopBottomPanel::bottom("console_panel")
+            .min_height(clamped_h)
+            .max_height(clamped_h)
             .show(ctx, |ui| {
+                // ── Drag strip ───────────────────────────────────────────────
+                let strip_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), 5.0),
+                );
+                let drag = ui.allocate_rect(strip_rect, egui::Sense::drag());
+                if drag.hovered() || drag.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeRow);
+                }
+                if drag.dragged() {
+                    self.console_panel_height =
+                        (self.console_panel_height - drag.drag_delta().y)
+                            .clamp(120.0, screen_h * 0.75);
+                    ctx.request_repaint();
+                }
+                // Draw a faint line so the drag zone is discoverable
+                let mid_y = strip_rect.center().y;
+                ui.painter().hline(
+                    strip_rect.x_range(),
+                    mid_y,
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+                );
+
                 self.draw_console_panel(ui, ctx);
             });
-        let rendered_h = panel_resp.response.rect.height();
-        if rendered_h > 10.0 {
-            self.console_panel_height = rendered_h;
-        }
 
         // ── Central panel ────────────────────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
