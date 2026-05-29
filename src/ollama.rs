@@ -446,6 +446,32 @@ impl HfFile {
     pub fn quant_label(&self) -> String {
         extract_quant_label(&self.rfilename)
     }
+
+    /// `true` when this file is one shard of a multi-part split.
+    /// Ollama cannot pull split GGUFs (ollama/ollama#5245).
+    pub fn is_split(&self) -> bool {
+        is_split_gguf(&self.rfilename)
+    }
+}
+
+/// Returns `true` for split-shard GGUF filenames like
+/// `model-Q5_K_S-00001-of-00003.gguf`.
+fn is_split_gguf(name: &str) -> bool {
+    let stem = name.trim_end_matches(".gguf");
+    let Some(of_pos) = stem.find("-of-") else {
+        return false;
+    };
+    let after = &stem[of_pos + 4..];
+    let before = &stem[..of_pos];
+    !after.is_empty()
+        && after.chars().all(|c| c.is_ascii_digit())
+        && before
+            .rfind('-')
+            .map(|dash| {
+                let idx = &before[dash + 1..];
+                !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit())
+            })
+            .unwrap_or(false)
 }
 
 /// Extract the quantization label from a GGUF filename.
@@ -552,6 +578,10 @@ fn list_hf_repo_files_at(hf_base: &str, model_id: &str) -> Result<Vec<HfFile>> {
             if !name.ends_with(".gguf") {
                 return None;
             }
+            // Skip split shards — Ollama cannot pull them (ollama/ollama#5245).
+            if is_split_gguf(name) {
+                return None;
+            }
             let size = s.get("size").and_then(|sz| sz.as_u64()).unwrap_or(0);
             Some(HfFile {
                 rfilename: name.to_string(),
@@ -606,6 +636,16 @@ mod tests {
     use super::*;
 
     // --- estimate_vram_gb ---
+
+    #[test]
+    fn split_gguf_detected() {
+        assert!(is_split_gguf("model-Q5_K_S-00001-of-00003.gguf"));
+        assert!(is_split_gguf("Qwen3-Coder-Next-Q8_0-00002-of-00005.gguf"));
+        assert!(!is_split_gguf("model-Q5_K_M.gguf"));
+        assert!(!is_split_gguf("model-F16.gguf"));
+        // "-of-" present but not digit-only parts — not a split shard
+        assert!(!is_split_gguf("model-state-of-the-art-Q4_K_M.gguf"));
+    }
 
     #[test]
     fn vram_estimate_common_sizes() {

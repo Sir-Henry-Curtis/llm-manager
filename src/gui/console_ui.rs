@@ -95,12 +95,6 @@ impl LLMManagerApp {
 
         ui.separator();
 
-        let mut log_text = if lines.is_empty() {
-            "No output yet.".to_string()
-        } else {
-            lines.join("\n")
-        };
-
         let pointer_selecting = ctx.input(|i| i.pointer.primary_down());
         let input_height = 28.0;
         let scroll_height = (ui.available_height() - input_height - 4.0).max(48.0);
@@ -110,14 +104,26 @@ impl LLMManagerApp {
             .stick_to_bottom(self.console_at_bottom && !pointer_selecting)
             .max_height(scroll_height)
             .show(ui, |ui| {
-                ui.add_sized(
-                    [ui.available_width(), scroll_height],
-                    egui::TextEdit::multiline(&mut log_text)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace)
-                        .interactive(true)
-                        .lock_focus(true),
-                );
+                ui.set_width(ui.available_width());
+                if lines.is_empty() {
+                    ui.label(
+                        RichText::new("No output yet.")
+                            .monospace()
+                            .color(Color32::DARK_GRAY),
+                    );
+                } else {
+                    for line in &lines {
+                        let color = match stats::classify_level(line) {
+                            "ERROR" => Color32::from_rgb(220, 80, 80),
+                            "WARNING" => Color32::from_rgb(200, 160, 60),
+                            _ => Color32::from_rgb(160, 160, 165),
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(line).monospace().color(color))
+                                .selectable(true),
+                        );
+                    }
+                }
             });
 
         // Smart-scroll state update

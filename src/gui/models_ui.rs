@@ -709,11 +709,15 @@ impl LLMManagerApp {
                                 }
                             }
                         }
-                        ModelStatus::PullError(e) => {
+                        ModelStatus::PullError(_) => {
                             if ollama_online && ui.small_button("Retry").clicked() {
                                 self.do_pull(ctx.clone(), model);
                             }
-                            ui.label(RichText::new(e).small().color(Color32::RED));
+                            ui.label(
+                                RichText::new("Error — see console")
+                                    .small()
+                                    .color(Color32::RED),
+                            );
                         }
                         _ => {}
                     }

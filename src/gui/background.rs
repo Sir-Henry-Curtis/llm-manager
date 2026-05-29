@@ -266,16 +266,25 @@ pub(crate) fn start_pull_thread(state: Arc<Mutex<GuiState>>, ctx: egui::Context,
             },
         );
 
+        let cancelled = cancel_progress.load(Ordering::Relaxed);
+        let new_status = match result {
+            Ok(()) => ModelStatus::Available,
+            Err(_) if cancelled => ModelStatus::NotFound,
+            Err(ref e) => ModelStatus::PullError(e.to_string()),
+        };
+        let error_msg = if let ModelStatus::PullError(ref msg) = new_status {
+            Some(format!("ERROR pulling '{}': {}", req.model_name, msg))
+        } else {
+            None
+        };
         let mut s = state.lock().unwrap();
         s.active_pull_name = None;
         s.active_cancel = None;
-        let cancelled = cancel_progress.load(Ordering::Relaxed);
         if let Some(m) = s.models.iter_mut().find(|m| m.name == req.model_name) {
-            m.status = match result {
-                Ok(()) => ModelStatus::Available,
-                Err(_) if cancelled => ModelStatus::NotFound,
-                Err(e) => ModelStatus::PullError(e.to_string()),
-            };
+            m.status = new_status;
+        }
+        if let Some(msg) = error_msg {
+            s.console.push_line(msg);
         }
         let next = s.pull_queue.pop_front();
         drop(s);
