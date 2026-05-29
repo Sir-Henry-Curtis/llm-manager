@@ -293,7 +293,45 @@ is ready, rather than always waiting the maximum.
 
 ---
 
-## 9. Application icon format is platform-specific
+## 9. TCP RST from HTTP clients triggers `WinError 10054` in server logs
+
+**Severity:** Low (noise — no functional impact)
+
+**Platform:** Windows + Python 3.10
+
+### What happened
+The admin UI health check (`check_admin_ui`) followed the 307 redirect from
+`/ui` to `/ui/`.  After receiving the response, reqwest closed the TCP
+connection.  On Windows, some connection closures emit a TCP RST instead of a
+graceful FIN.  Python 3.10's `ProactorEventLoop` does not suppress the resulting
+`ConnectionResetError` in `_call_connection_lost`, so a full traceback appeared
+in the LiteLLM log every 4 seconds:
+
+```
+ConnectionResetError: [WinError 10054] An existing connection was forcibly
+closed by the remote host
+```
+
+Python 3.11+ suppresses this specific error path.
+
+### Workaround applied
+Stop following the redirect.  A 307 from `/ui` already proves the endpoint
+exists — treat `2xx | 3xx` as healthy:
+
+```rust
+reqwest::blocking::Client::builder()
+    .redirect(reqwest::redirect::Policy::none())
+    ...
+    .map(|r| r.status().is_success() || r.status().is_redirection())
+```
+
+### Cleaner long-term fix
+Upgrade the LiteLLM venv to Python 3.11+.  The fix is already in CPython;
+no code change needed on our side.
+
+---
+
+## 10. Application icon format is platform-specific
 
 **Severity:** Low (cosmetic)
 
