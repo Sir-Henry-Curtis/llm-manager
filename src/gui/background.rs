@@ -2,14 +2,18 @@
 //! component health checks.  All functions in this file run on dedicated
 //! threads and communicate with the GUI via `Arc<Mutex<GuiState>>`.
 
-use crate::config::data_dir;
-use crate::{backends, gpu, health, ollama, process::process_alive, setup, stats};
+use crate::config::{data_dir, AppConfig};
+use crate::{backends, gpu, health, ollama, process, setup, stats};
+use process::process_alive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use super::{BackendHealth, GuiState, HfResultEntry, ModelStatus, PullRequest, SearchResultEntry, OLLAMA_DEFAULT_BASE};
+use super::{
+    BackendHealth, GuiState, HfResultEntry, ModelStatus, PgSetupState, PullRequest,
+    SearchResultEntry, OLLAMA_DEFAULT_BASE,
+};
 
 // ---------------------------------------------------------------------------
 // Ollama registry tag fetch helpers
@@ -32,8 +36,14 @@ pub(crate) fn fetch_tags_parallel(
         let ctx2 = ctx.clone();
         let model_name = {
             let s = state.lock().unwrap();
-            let list = if popular { &s.popular_results } else { &s.search_results };
-            list.get(idx).map(|e| e.model.name.clone()).unwrap_or_default()
+            let list = if popular {
+                &s.popular_results
+            } else {
+                &s.search_results
+            };
+            list.get(idx)
+                .map(|e| e.model.name.clone())
+                .unwrap_or_default()
         };
         thread::spawn(move || {
             let tags = ollama::list_registry_tags(&model_name).unwrap_or_default();
@@ -68,8 +78,13 @@ pub(crate) fn fetch_tags_parallel(
 }
 
 pub(super) fn start_popular_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
-    let gpu_total_mb =
-        state.lock().unwrap().gpu_info.as_ref().map(|g| g.total_mb).unwrap_or(0);
+    let gpu_total_mb = state
+        .lock()
+        .unwrap()
+        .gpu_info
+        .as_ref()
+        .map(|g| g.total_mb)
+        .unwrap_or(0);
     thread::spawn(move || {
         let models = ollama::list_popular_families(gpu_total_mb).unwrap_or_default();
         let entries: Vec<SearchResultEntry> = models
@@ -102,8 +117,12 @@ pub(super) fn start_model_tags_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Con
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                let family =
-                    m.ollama_model.split(':').next().unwrap_or(&m.name).to_string();
+                let family = m
+                    .ollama_model
+                    .split(':')
+                    .next()
+                    .unwrap_or(&m.name)
+                    .to_string();
                 (i, family)
             })
             .collect()
@@ -150,14 +169,23 @@ pub(crate) fn fetch_hf_files_parallel(
         let ctx2 = ctx.clone();
         let model_id = {
             let s = state.lock().unwrap();
-            let list = if popular { &s.hf_popular } else { &s.hf_search_results };
-            list.get(idx).map(|e| e.model.model_id.clone()).unwrap_or_default()
+            let list = if popular {
+                &s.hf_popular
+            } else {
+                &s.hf_search_results
+            };
+            list.get(idx)
+                .map(|e| e.model.model_id.clone())
+                .unwrap_or_default()
         };
         thread::spawn(move || {
             let files = ollama::list_hf_repo_files(&model_id).unwrap_or_default();
             let mut s = state2.lock().unwrap();
-            let list =
-                if popular { &mut s.hf_popular } else { &mut s.hf_search_results };
+            let list = if popular {
+                &mut s.hf_popular
+            } else {
+                &mut s.hf_search_results
+            };
             if let Some(entry) = list.get_mut(idx) {
                 if entry.model.model_id == model_id {
                     entry.files = Some(files);
@@ -175,7 +203,11 @@ pub(super) fn start_hf_popular_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Con
         let models = ollama::list_hf_popular_gguf().unwrap_or_default();
         let entries: Vec<HfResultEntry> = models
             .into_iter()
-            .map(|m| HfResultEntry { model: m, files: None, files_loading: true })
+            .map(|m| HfResultEntry {
+                model: m,
+                files: None,
+                files_loading: true,
+            })
             .collect();
         let count = entries.len();
         {
@@ -194,11 +226,7 @@ pub(super) fn start_hf_popular_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Con
 
 /// Start a pull thread for `req`.  When it finishes, automatically dequeues
 /// and starts the next `PullRequest` in `GuiState::pull_queue`, if any.
-pub(crate) fn start_pull_thread(
-    state: Arc<Mutex<GuiState>>,
-    ctx: egui::Context,
-    req: PullRequest,
-) {
+pub(crate) fn start_pull_thread(state: Arc<Mutex<GuiState>>, ctx: egui::Context, req: PullRequest) {
     let cancel = Arc::new(AtomicBool::new(false));
 
     {
@@ -297,13 +325,104 @@ pub(crate) fn start_component_check(state: Arc<Mutex<GuiState>>, ctx: egui::Cont
     });
 }
 
+/// Run component check then database auto-setup sequentially.
+/// Called once at startup; for the Settings "Check All" button use
+/// `start_component_check` instead.
+pub(crate) fn start_startup_checks(
+    state: Arc<Mutex<GuiState>>,
+    ctx: egui::Context,
+    cfg: AppConfig,
+) {
+    thread::spawn(move || {
+        // ── Phase 1: component check ─────────────────────────────────────────
+        {
+            let mut s = state.lock().unwrap();
+            s.console.push_line("── Checking components ──".to_string());
+            s.install_health = None;
+        }
+        ctx.request_repaint();
+
+        let health = setup::component_status();
+
+        let litellm_ok = health.litellm.is_ok;
+        {
+            let mut s = state.lock().unwrap();
+            let rows: &[(&str, &setup::ComponentInfo)] = &[
+                ("uv", &health.uv),
+                ("Python venv", &health.venv_python),
+                ("LiteLLM", &health.litellm),
+                ("Ollama", &health.ollama),
+            ];
+            for (name, info) in rows {
+                let mark = if info.is_ok { "✓" } else { "✗" };
+                let ver = if info.version.is_empty() {
+                    "not found".to_string()
+                } else {
+                    info.version.clone()
+                };
+                s.console.push_line(format!("  {mark} {name}: {ver}"));
+            }
+            s.install_health = Some(health);
+        }
+        ctx.request_repaint();
+
+        // ── Phase 2: database auto-setup ─────────────────────────────────────
+        if !litellm_ok {
+            // Prisma lives inside the LiteLLM install; skip DB setup until
+            // the user runs Repair.
+            state.lock().unwrap().console.push_line(
+                "  ! Skipping database setup — install LiteLLM first (use Repair).".to_string(),
+            );
+            ctx.request_repaint();
+            return;
+        }
+
+        {
+            let mut s = state.lock().unwrap();
+            s.console.push_line("── Setting up PostgreSQL ──".to_string());
+            s.pg_setup = PgSetupState::Working("Checking PostgreSQL…".into());
+        }
+        ctx.request_repaint();
+
+        let mut cfg = cfg;
+        match process::ensure_database_ready(&mut cfg) {
+            Ok(_) => {
+                let mut s = state.lock().unwrap();
+                // ensure_database_ready doesn't update pg_setup itself, so set it here.
+                s.pg_setup = PgSetupState::Ready("PostgreSQL is ready.".into());
+            }
+            Err(e) => {
+                state.lock().unwrap().pg_setup = PgSetupState::Failed(e.to_string());
+            }
+        }
+        ctx.request_repaint();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// App-log forwarder: drains app_log channel into ConsolePane
+// ---------------------------------------------------------------------------
+
+pub(super) fn start_app_log_forwarder(
+    rx: std::sync::mpsc::Receiver<String>,
+    state: Arc<Mutex<GuiState>>,
+    ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        for msg in rx {
+            state.lock().unwrap().console.push_line(msg);
+            ctx.request_repaint();
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // LiteLLM log tail + stats
 // ---------------------------------------------------------------------------
 
 pub(super) fn start_log_tail(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
     thread::spawn(move || {
-        use std::fs::File;
+        use std::fs::{File, OpenOptions};
         use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
         let log_path = data_dir().join("litellm.log");
@@ -312,28 +431,25 @@ pub(super) fn start_log_tail(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
         // Open stats DB; if it fails, continue without stats.
         let db = stats::StatsDb::open(&db_path).ok();
 
-        let mut last_offset: u64 = 0;
-
-        // Initial read: seek to near the end of the file to show recent lines.
-        if let Ok(mut file) = File::open(&log_path) {
-            if let Ok(meta) = file.metadata() {
-                let start = meta.len().saturating_sub(8192);
-                let _ = file.seek(SeekFrom::Start(start));
-            }
-            let reader = BufReader::new(&file);
-            let initial: Vec<String> = reader.lines().map_while(Result::ok).collect();
-            last_offset = file.stream_position().unwrap_or(0);
-            let mut s = state.lock().unwrap();
-            for line in initial {
-                s.console.push_line(line);
-            }
+        // Truncate the log file so each app run starts with a clean console.
+        if let Some(p) = log_path.parent() {
+            let _ = std::fs::create_dir_all(p);
         }
+        let _ = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&log_path);
+
+        let mut last_offset: u64 = 0;
 
         // Poll loop: read new lines appended to the log file.
         loop {
             thread::sleep(Duration::from_secs(2));
 
-            let Ok(mut file) = File::open(&log_path) else { continue };
+            let Ok(mut file) = File::open(&log_path) else {
+                continue;
+            };
             let Ok(meta) = file.metadata() else { continue };
             let file_len = meta.len();
 
@@ -393,9 +509,8 @@ pub(super) fn start_log_tail(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
 pub(super) fn start_status_polling(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
     thread::spawn(move || {
         use sysinfo::{CpuRefreshKind, RefreshKind, System};
-        let mut sys = System::new_with_specifics(
-            RefreshKind::new().with_cpu(CpuRefreshKind::everything()),
-        );
+        let mut sys =
+            System::new_with_specifics(RefreshKind::new().with_cpu(CpuRefreshKind::everything()));
         loop {
             poll_once(&state, &ctx, &mut sys);
             thread::sleep(Duration::from_secs(4));
@@ -403,11 +518,7 @@ pub(super) fn start_status_polling(state: Arc<Mutex<GuiState>>, ctx: egui::Conte
     });
 }
 
-fn poll_once(
-    state: &Arc<Mutex<GuiState>>,
-    ctx: &egui::Context,
-    sys: &mut sysinfo::System,
-) {
+fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context, sys: &mut sysinfo::System) {
     let (proxy_url, ollama_base) = {
         let s = state.lock().unwrap();
         (
@@ -428,7 +539,11 @@ fn poll_once(
             .unwrap_or(false)
     };
     let api_ok = health::check_once(&proxy_url).unwrap_or(false);
-    let admin_ui_ok = if api_ok { health::check_admin_ui(&proxy_url) } else { false };
+    let admin_ui_ok = if api_ok {
+        health::check_admin_ui(&proxy_url)
+    } else {
+        false
+    };
 
     let ollama_ok = ollama::is_online(&ollama_base);
     let local_models: Vec<ollama::LocalModel> = if ollama_ok {
@@ -474,12 +589,16 @@ fn poll_once(
             continue;
         }
 
-        if matches!(m.status, ModelStatus::Pulling { .. } | ModelStatus::Deleting) {
+        if matches!(
+            m.status,
+            ModelStatus::Pulling { .. } | ModelStatus::Deleting
+        ) {
             continue;
         }
         if ollama_ok {
-            if let Some(local) =
-                local_models.iter().find(|n| ollama::tag_matches(&n.name, &m.ollama_model))
+            if let Some(local) = local_models
+                .iter()
+                .find(|n| ollama::tag_matches(&n.name, &m.ollama_model))
             {
                 m.status = ModelStatus::Available;
                 m.size_bytes = local.size_bytes;
@@ -498,16 +617,10 @@ fn poll_once(
         }
 
         // Queue an update check for downloaded Ollama models that haven't been checked yet.
-        if !m.update_check_started
-            && !m.digest.is_empty()
-            && !m.ollama_model.starts_with("hf.co/")
+        if !m.update_check_started && !m.digest.is_empty() && !m.ollama_model.starts_with("hf.co/")
         {
             m.update_check_started = true;
-            update_check_needed.push((
-                m.name.clone(),
-                m.ollama_model.clone(),
-                m.digest.clone(),
-            ));
+            update_check_needed.push((m.name.clone(), m.ollama_model.clone(), m.digest.clone()));
         }
     }
     drop(s);
@@ -517,8 +630,15 @@ fn poll_once(
     // Results are written into GuiState.backend_health.
     for base_url in non_ollama_bases {
         let online = backends::check_backend_health(&base_url);
-        let health = BackendHealth { online, latency_ms: None };
-        state.lock().unwrap().backend_health.insert(base_url, health);
+        let health = BackendHealth {
+            online,
+            latency_ms: None,
+        };
+        state
+            .lock()
+            .unwrap()
+            .backend_health
+            .insert(base_url, health);
     }
 
     // Spawn one lightweight thread per model that needs an update check.

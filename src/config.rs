@@ -156,7 +156,11 @@ impl Default for ServerConfig {
 /// When None, LiteLLM runs without a database — the API works but the admin UI is disabled.
 /// Set `database_url = "postgresql://user:pass@localhost/litellm"` in [server] to enable the UI.
 pub fn effective_db_url(cfg: &ServerConfig) -> Option<String> {
-    cfg.database_url.clone()
+    cfg.database_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -253,7 +257,11 @@ impl AppConfig {
         let defaults = Self::default_with_models();
         for model in &mut self.models {
             if model.size_hint.is_empty() {
-                if let Some(def) = defaults.models.iter().find(|d| d.ollama_model == model.ollama_model) {
+                if let Some(def) = defaults
+                    .models
+                    .iter()
+                    .find(|d| d.ollama_model == model.ollama_model)
+                {
                     model.size_hint = def.size_hint.clone();
                 }
             }
@@ -285,9 +293,9 @@ pub fn generate_litellm_yaml(cfg: &AppConfig) -> Result<String> {
             // LiteLLM provider prefix depends on the backend type.
             let model_str = match m.backend {
                 BackendType::Ollama => format!("ollama/{}", m.ollama_model),
-                BackendType::LlamaCpp
-                | BackendType::OpenAiCompat
-                | BackendType::VLlm => format!("openai/{}", m.ollama_model),
+                BackendType::LlamaCpp | BackendType::OpenAiCompat | BackendType::VLlm => {
+                    format!("openai/{}", m.ollama_model)
+                }
             };
             let mut params = serde_json::json!({
                 "model": model_str,
@@ -324,7 +332,10 @@ pub fn generate_litellm_yaml(cfg: &AppConfig) -> Result<String> {
                 entry.insert("url".to_string(), serde_json::Value::String(url.clone()));
             }
             if let Some(cmd) = &mcp.command {
-                entry.insert("command".to_string(), serde_json::Value::String(cmd.clone()));
+                entry.insert(
+                    "command".to_string(),
+                    serde_json::Value::String(cmd.clone()),
+                );
             }
             if !mcp.args.is_empty() {
                 entry.insert("args".to_string(), serde_json::json!(mcp.args));
@@ -411,7 +422,10 @@ mod tests {
         assert_eq!(cfg.server.host, "localhost");
         assert_eq!(cfg.server.port, 4000);
         assert!(cfg.server.database_url.is_none());
-        assert!(!cfg.server.api_key.is_empty(), "default api_key must not be empty");
+        assert!(
+            !cfg.server.api_key.is_empty(),
+            "default api_key must not be empty"
+        );
     }
 
     #[test]
@@ -434,9 +448,15 @@ mod tests {
         let loaded = AppConfig::load(&path).unwrap();
         assert_eq!(loaded.models.len(), original.models.len());
         assert_eq!(loaded.server.port, original.server.port);
-        assert_eq!(loaded.server.api_key, original.server.api_key, "api_key must survive TOML round-trip");
+        assert_eq!(
+            loaded.server.api_key, original.server.api_key,
+            "api_key must survive TOML round-trip"
+        );
         assert_eq!(loaded.models[0].name, original.models[0].name);
-        assert_eq!(loaded.models[0].ollama_model, original.models[0].ollama_model);
+        assert_eq!(
+            loaded.models[0].ollama_model,
+            original.models[0].ollama_model
+        );
     }
 
     #[test]
@@ -450,7 +470,10 @@ mod tests {
         cfg.save(&path).unwrap();
 
         let loaded = AppConfig::load(&path).unwrap();
-        assert!(!loaded.server.api_key.is_empty(), "load() must backfill an empty api_key");
+        assert!(
+            !loaded.server.api_key.is_empty(),
+            "load() must backfill an empty api_key"
+        );
     }
 
     #[test]
@@ -468,8 +491,16 @@ mod tests {
         let cfg = AppConfig::default_with_models();
         let yaml = generate_litellm_yaml(&cfg).unwrap();
         for m in &cfg.models {
-            assert!(yaml.contains(&m.name), "YAML missing model name: {}", m.name);
-            assert!(yaml.contains(&m.ollama_model), "YAML missing ollama_model: {}", m.ollama_model);
+            assert!(
+                yaml.contains(&m.name),
+                "YAML missing model name: {}",
+                m.name
+            );
+            assert!(
+                yaml.contains(&m.ollama_model),
+                "YAML missing ollama_model: {}",
+                m.ollama_model
+            );
         }
     }
 
@@ -478,8 +509,14 @@ mod tests {
         let cfg = AppConfig::default_with_models();
         let yaml = generate_litellm_yaml(&cfg).unwrap();
         assert!(yaml.contains("master_key"));
-        assert!(yaml.contains(&cfg.server.api_key), "YAML must contain the configured api_key");
-        assert!(!yaml.contains("sk-local"), "YAML must not contain the hardcoded fallback key");
+        assert!(
+            yaml.contains(&cfg.server.api_key),
+            "YAML must contain the configured api_key"
+        );
+        assert!(
+            !yaml.contains("sk-local"),
+            "YAML must not contain the hardcoded fallback key"
+        );
     }
 
     #[test]
@@ -547,8 +584,14 @@ mod tests {
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
-        assert!(yaml.contains("openai/llama3-8b-instruct"), "llama.cpp must use openai/ prefix");
-        assert!(!yaml.contains("ollama/"), "llama.cpp must not use ollama/ prefix");
+        assert!(
+            yaml.contains("openai/llama3-8b-instruct"),
+            "llama.cpp must use openai/ prefix"
+        );
+        assert!(
+            !yaml.contains("ollama/"),
+            "llama.cpp must not use ollama/ prefix"
+        );
         assert!(yaml.contains("http://localhost:8080"));
     }
 
@@ -587,7 +630,10 @@ mod tests {
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
-        assert!(yaml.contains("sk-my-vllm-key"), "per-model api_key must appear in YAML");
+        assert!(
+            yaml.contains("sk-my-vllm-key"),
+            "per-model api_key must appear in YAML"
+        );
     }
 
     #[test]

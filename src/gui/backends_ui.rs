@@ -1,5 +1,4 @@
-//! "Backend Servers" section — health indicators for non-Ollama backends,
-//! the "Add Backend Model" form, and the LM Studio one-click import panel.
+//! Backend model settings — health indicators, manual backend form, and LM Studio import.
 
 use crate::backends;
 use crate::config::BackendType;
@@ -23,8 +22,7 @@ impl LLMManagerApp {
                 ui.add_space(4.0);
 
                 // Deduplicate by base URL
-                let mut seen: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                 for m in &non_ollama_models {
                     if seen.insert(m.ollama_base.clone()) {
                         let health = s.backend_health.get(&m.ollama_base);
@@ -39,9 +37,7 @@ impl LLMManagerApp {
                                 } else {
                                     super::led_off(ui, Color32::LIGHT_RED);
                                     ui.label(
-                                        RichText::new("Offline")
-                                            .small()
-                                            .color(Color32::LIGHT_RED),
+                                        RichText::new("Offline").small().color(Color32::LIGHT_RED),
                                     );
                                 }
                             } else {
@@ -68,16 +64,9 @@ impl LLMManagerApp {
             }
         }
 
-        egui::CollapsingHeader::new(
-            RichText::new("Add Backend Model").size(16.0).strong(),
-        )
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.add_space(4.0);
-            self.draw_add_backend_form(ui, ctx);
-            ui.add_space(10.0);
-            self.draw_lmstudio_import(ui, ctx);
-        });
+        self.draw_add_backend_form(ui, ctx);
+        ui.add_space(10.0);
+        self.draw_lmstudio_import(ui, ctx);
     }
 
     // ── "Add Backend Model" form ──────────────────────────────────────────
@@ -100,11 +89,7 @@ impl LLMManagerApp {
             ui.label("Backend:");
             for backend in BackendType::all() {
                 let selected = &self.add_backend_type == backend;
-                if ui
-                    .selectable_label(selected, backend.label())
-                    .clicked()
-                    && !selected
-                {
+                if ui.selectable_label(selected, backend.label()).clicked() && !selected {
                     self.add_backend_type = backend.clone();
                     // Pre-fill the URL with the default for this backend type.
                     if self.add_backend_url.is_empty()
@@ -190,8 +175,7 @@ impl LLMManagerApp {
             let backend = self.add_backend_type.clone();
 
             if self.config.models.iter().any(|m| m.name == name) {
-                self.add_backend_error =
-                    Some(format!("A model named '{name}' already exists."));
+                self.add_backend_error = Some(format!("A model named '{name}' already exists."));
             } else {
                 self.do_add_backend_model(ctx.clone(), name, model, url, backend, key);
                 self.add_backend_name.clear();
@@ -232,7 +216,11 @@ impl LLMManagerApp {
         if !done {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new());
-                ui.label(RichText::new("Scanning for LM Studio models…").small().weak());
+                ui.label(
+                    RichText::new("Scanning for LM Studio models…")
+                        .small()
+                        .weak(),
+                );
             });
             return;
         }
@@ -287,9 +275,7 @@ impl LLMManagerApp {
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if already {
-                                ui.label(
-                                    RichText::new("✓ Imported").small().color(Color32::GREEN),
-                                );
+                                ui.label(RichText::new("✓ Imported").small().color(Color32::GREEN));
                             } else if ui.small_button("Import").clicked() {
                                 self.do_add_backend_model(
                                     ctx.clone(),

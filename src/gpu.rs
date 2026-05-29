@@ -62,7 +62,11 @@ mod tests {
     use super::*;
 
     fn make_gpu(free_mb: u64, total_mb: u64) -> GpuInfo {
-        GpuInfo { name: "Test GPU".to_string(), free_mb, total_mb }
+        GpuInfo {
+            name: "Test GPU".to_string(),
+            free_mb,
+            total_mb,
+        }
     }
 
     #[test]

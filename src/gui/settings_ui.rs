@@ -1,10 +1,10 @@
-//! Settings window — Components / Server / Advanced tabs.
+//! Settings window — Components / Server / Backend Models / Advanced tabs.
 
 use crate::config::{config_path, data_dir};
 use crate::setup;
 use egui::{Align, Color32, Layout, RichText};
 
-use super::{background::start_component_check, LLMManagerApp, SettingsTab};
+use super::{background::start_component_check, LLMManagerApp, PgSetupState, SettingsTab};
 
 impl LLMManagerApp {
     pub(super) fn draw_settings_window(&mut self, ctx: &egui::Context) {
@@ -21,36 +21,28 @@ impl LLMManagerApp {
                         SettingsTab::Components,
                         "Components",
                     );
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Server, "Server");
                     ui.selectable_value(
                         &mut self.settings_tab,
-                        SettingsTab::Server,
-                        "Server",
+                        SettingsTab::BackendModels,
+                        "Backend Models",
                     );
-                    ui.selectable_value(
-                        &mut self.settings_tab,
-                        SettingsTab::Advanced,
-                        "Advanced",
-                    );
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Advanced, "Advanced");
                 });
                 ui.separator();
                 ui.add_space(4.0);
 
                 match self.settings_tab {
-                    SettingsTab::Components => {
-                        self.draw_settings_components(ui, ctx)
-                    }
+                    SettingsTab::Components => self.draw_settings_components(ui, ctx),
                     SettingsTab::Server => self.draw_settings_server(ui, ctx),
+                    SettingsTab::BackendModels => self.draw_backends_section(ui, ctx),
                     SettingsTab::Advanced => self.draw_settings_advanced(ui),
                 }
             });
         self.show_settings = open;
     }
 
-    fn draw_settings_components(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-    ) {
+    fn draw_settings_components(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let health = self.state.lock().unwrap().install_health.clone();
 
         ui.horizontal(|ui| {
@@ -58,10 +50,7 @@ impl LLMManagerApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Check All").clicked() {
                     // Re-run the component check
-                    start_component_check(
-                        std::sync::Arc::clone(&self.state),
-                        ctx.clone(),
-                    );
+                    start_component_check(std::sync::Arc::clone(&self.state), ctx.clone());
                     self.state.lock().unwrap().repair_dismissed = false;
                 }
                 if ui.button("Repair Missing").clicked() {
@@ -93,30 +82,18 @@ impl LLMManagerApp {
                     for (name, info, required) in rows {
                         ui.label(RichText::new(*name).small());
                         if info.is_ok {
-                            ui.label(
-                                RichText::new("✓ OK").color(Color32::GREEN).small(),
-                            );
+                            ui.label(RichText::new("✓ OK").color(Color32::GREEN).small());
                         } else if *required {
-                            ui.label(
-                                RichText::new("✗ Missing")
-                                    .color(Color32::LIGHT_RED)
-                                    .small(),
-                            );
+                            ui.label(RichText::new("✗ Missing").color(Color32::LIGHT_RED).small());
                         } else {
-                            ui.label(
-                                RichText::new("! Missing")
-                                    .color(Color32::YELLOW)
-                                    .small(),
-                            );
+                            ui.label(RichText::new("! Missing").color(Color32::YELLOW).small());
                         }
                         let ver = if info.version.is_empty() {
                             "—"
                         } else {
                             &info.version
                         };
-                        ui.label(
-                            RichText::new(ver).monospace().small().weak(),
-                        );
+                        ui.label(RichText::new(ver).monospace().small().weak());
                         if !info.is_ok && ui.small_button("Reinstall").clicked() {
                             self.do_repair(ctx.clone());
                         }
@@ -190,15 +167,84 @@ impl LLMManagerApp {
         ui.separator();
         ui.add_space(6.0);
 
-        // Database URL
-        ui.label(RichText::new("Database URL").strong().small());
+        // ── Database / PostgreSQL ─────────────────────────────────────────────
+        ui.label(RichText::new("PostgreSQL").strong().small());
         ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Required for the LiteLLM admin UI and virtual API keys. \
+                 Click 'Set up PostgreSQL' to auto-install an embedded instance \
+                 (~350 MB download, no admin rights required). \
+                 Or enter a connection URL manually for an existing PostgreSQL server.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(6.0);
+
+        // Status / action row
+        let pg_state = self.state.lock().unwrap().pg_setup.clone();
+        let busy = matches!(pg_state, PgSetupState::Working(_));
+
         ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("Set up PostgreSQL"))
+                .on_hover_text(
+                    "Detects or installs an embedded PostgreSQL instance automatically. \
+                     Downloads ~350 MB on first run; no admin rights required.",
+                )
+                .clicked()
+            {
+                self.do_setup_postgres(ctx.clone());
+            }
+            if ui.button("Open Download Page").clicked() {
+                self.do_download_postgres(ctx.clone());
+            }
+
+            match &pg_state {
+                PgSetupState::Idle => {}
+                PgSetupState::Working(msg) => {
+                    ui.add(egui::Spinner::new());
+                    ui.label(RichText::new(msg).small().weak());
+                }
+                PgSetupState::PostgresFound => {
+                    ui.label(
+                        RichText::new(
+                            "✓ PostgreSQL found on port 5432 — enter your connection URL below.",
+                        )
+                        .small()
+                        .color(Color32::GREEN),
+                    );
+                }
+                PgSetupState::Ready(msg) => {
+                    if let Ok(fresh) = crate::config::AppConfig::load(&config_path()) {
+                        self.db_url = fresh.server.database_url.clone().unwrap_or_default();
+                        self.config = fresh;
+                    }
+                    ui.label(
+                        RichText::new(format!("✓ {msg}"))
+                            .small()
+                            .color(Color32::GREEN),
+                    );
+                }
+                PgSetupState::Failed(err) => {
+                    ui.label(
+                        RichText::new(format!("✗ {err}"))
+                            .small()
+                            .color(Color32::LIGHT_RED),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // Manual URL override field
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("DATABASE_URL:").small().weak());
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.db_url)
-                    .hint_text(
-                        "postgresql://user:pass@localhost/litellm  or  sqlite:///path/litellm.db",
-                    )
+                    .hint_text("postgresql://user:pass@localhost:5432/litellm")
                     .desired_width(360.0)
                     .font(egui::TextStyle::Monospace),
             );
@@ -212,33 +258,15 @@ impl LLMManagerApp {
                 self.save_db_url();
             }
         });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Quick:").small().weak());
-            let sqlite_url =
-                format!("sqlite:///{}", data_dir().join("litellm.db").display());
-            if ui
-                .small_button("Use local SQLite")
-                .on_hover_text(format!(
-                    "Fills in {sqlite_url}\n\
-                     Enables usage stats; virtual keys require PostgreSQL"
-                ))
-                .clicked()
-            {
-                self.db_url = sqlite_url;
-                self.save_db_url();
-            }
-        });
     }
 
     fn draw_settings_advanced(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Advanced").strong().small());
         ui.add_space(4.0);
         ui.label(
-            RichText::new(
-                "Additional options will appear here in a future release.",
-            )
-            .weak()
-            .small(),
+            RichText::new("Additional options will appear here in a future release.")
+                .weak()
+                .small(),
         );
 
         ui.add_space(12.0);

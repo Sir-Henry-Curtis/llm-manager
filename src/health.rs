@@ -4,7 +4,7 @@ use anyhow::Result;
 ///
 /// Strategy:
 /// 1. GET / — no auth required, returns 200 "LiteLLM: RUNNING" when healthy.
-/// 2. GET /health with master key — fallback for proxies that block the root.
+/// 2. GET /health without credentials — fallback for proxies that block the root.
 pub fn check_once(base_url: &str) -> Result<bool> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
@@ -20,10 +20,10 @@ pub fn check_once(base_url: &str) -> Result<bool> {
         return Ok(true);
     }
 
-    // Fallback: /health with master key.
+    // Fallback: do not guess a master key here. The app generates its own key,
+    // and health checks must not depend on a stale hardcoded credential.
     Ok(client
         .get(format!("{}/health", base_url))
-        .header("Authorization", "Bearer sk-local")
         .send()
         .map(|r| r.status().is_success())
         .unwrap_or(false))
@@ -49,10 +49,7 @@ mod tests {
     fn unhealthy_server_both_endpoints_fail_returns_false() {
         let mut server = mockito::Server::new();
         let _root = server.mock("GET", "/").with_status(503).create();
-        let _health = server
-            .mock("GET", "/health")
-            .with_status(503)
-            .create();
+        let _health = server.mock("GET", "/health").with_status(503).create();
 
         assert_eq!(check_once(&server.url()).unwrap(), false);
     }
@@ -61,10 +58,7 @@ mod tests {
     fn fallback_health_endpoint_used_when_root_fails() {
         let mut server = mockito::Server::new();
         let _root = server.mock("GET", "/").with_status(404).create();
-        let _health = server
-            .mock("GET", "/health")
-            .with_status(200)
-            .create();
+        let _health = server.mock("GET", "/health").with_status(200).create();
 
         assert_eq!(check_once(&server.url()).unwrap(), true);
     }
@@ -76,7 +70,7 @@ mod tests {
         assert!(check_admin_ui_at(&server.url(), "/ui"));
     }
 
-    #[test]
+#[test]
     fn check_admin_ui_returns_false_on_non_200() {
         let mut server = mockito::Server::new();
         let _m = server.mock("GET", "/ui").with_status(404).create();

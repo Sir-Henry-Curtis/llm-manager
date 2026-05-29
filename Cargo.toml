@@ -43,6 +43,9 @@ zip = "2"
 # Open URLs in the default system browser
 open = "5"
 
+# ICO file parsing for application icon
+ico = "0.3"
+
 # System
 dirs = "5"
 rand = "0.9"

@@ -8,12 +8,12 @@
 //! write user text to that subprocess.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
 
 /// Maximum number of lines retained.  Oldest lines are evicted once the buffer
 /// reaches this capacity.
-pub const CAP: usize = 500;
+pub const CAP: usize = 2_000;
 
 /// Self-contained console state: a fixed-capacity ring buffer of text lines and
 /// an optional channel for sending input to an active subprocess.

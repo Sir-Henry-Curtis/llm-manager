@@ -129,7 +129,12 @@ fn scan_for_gguf(dir: &PathBuf, out: &mut Vec<LmStudioModel>) {
                 .and_then(|n| n.to_str())
                 .map(|n| n.trim_end_matches("-GGUF").to_string())
                 .unwrap_or_else(|| file_stem.clone());
-            out.push(LmStudioModel { name, path, size_bytes, quant });
+            out.push(LmStudioModel {
+                name,
+                path,
+                size_bytes,
+                quant,
+            });
         }
     }
 }
@@ -149,10 +154,18 @@ fn extract_quant_from_stem(stem: &str) -> String {
             || up == "F32"
             || (up.starts_with('Q')
                 && up.len() >= 2
-                && up.chars().nth(1).map(|c| c.is_ascii_digit()).unwrap_or(false))
+                && up
+                    .chars()
+                    .nth(1)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false))
             || (up.starts_with("IQ")
                 && up.len() >= 3
-                && up.chars().nth(2).map(|c| c.is_ascii_digit()).unwrap_or(false))
+                && up
+                    .chars()
+                    .nth(2)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false))
         {
             return up;
         }

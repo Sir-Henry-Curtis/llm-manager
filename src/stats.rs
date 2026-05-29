@@ -56,9 +56,9 @@ impl StatsDb {
         )?;
 
         // All latencies in sorted order for percentile calculation.
-        let mut stmt = self.conn.prepare(
-            "SELECT latency_ms FROM requests WHERE model = ?1 ORDER BY latency_ms",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT latency_ms FROM requests WHERE model = ?1 ORDER BY latency_ms")?;
         let sorted: Vec<f64> = stmt
             .query_map(params![model], |row| row.get(0))?
             .filter_map(|r| r.ok())
@@ -204,7 +204,12 @@ fn parse_from_json(v: &serde_json::Value) -> Option<RequestRecord> {
     if model.is_empty() {
         return None;
     }
-    Some(RequestRecord { model, tokens_in, tokens_out, latency_ms })
+    Some(RequestRecord {
+        model,
+        tokens_in,
+        tokens_out,
+        latency_ms,
+    })
 }
 
 fn parse_from_text(line: &str) -> Option<RequestRecord> {
@@ -227,7 +232,12 @@ fn parse_from_text(line: &str) -> Option<RequestRecord> {
     if model.is_empty() {
         return None;
     }
-    Some(RequestRecord { model, tokens_in, tokens_out, latency_ms })
+    Some(RequestRecord {
+        model,
+        tokens_in,
+        tokens_out,
+        latency_ms,
+    })
 }
 
 fn extract_field(line: &str, prefixes: &[&str]) -> Option<String> {
@@ -290,7 +300,9 @@ pub fn detect_ollama_error(line: &str) -> Option<String> {
             "GPU error: CUDA failed to initialize. Check nvidia-smi and GPU drivers.".to_string(),
         );
     }
-    if lower.contains("out of memory") && (lower.contains("gpu") || lower.contains("cuda") || lower.contains("vram")) {
+    if lower.contains("out of memory")
+        && (lower.contains("gpu") || lower.contains("cuda") || lower.contains("vram"))
+    {
         return Some(
             "GPU out of memory — unload running models or choose a smaller variant.".to_string(),
         );
@@ -429,7 +441,10 @@ mod tests {
     #[test]
     fn classify_level_detects_error() {
         assert_eq!(classify_level("ERROR: something broke"), "ERROR");
-        assert_eq!(classify_level("2024 - LiteLLM.proxy error: timeout"), "ERROR");
+        assert_eq!(
+            classify_level("2024 - LiteLLM.proxy error: timeout"),
+            "ERROR"
+        );
     }
 
     #[test]

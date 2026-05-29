@@ -2,13 +2,14 @@
 //! model downloads, size switches, and key rotation.
 
 use crate::config::{config_path, AppConfig, BackendType, ModelConfig};
-use crate::{ollama, process, setup};
+use crate::{database, health, ollama, process, setup};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use super::{
-    background::{start_component_check, start_pull_thread}, LLMManagerApp, ModelStatus, ModelUiState, PullRequest, OLLAMA_DEFAULT_BASE,
+    background::{start_component_check, start_pull_thread},
+    LLMManagerApp, ModelStatus, ModelUiState, PgSetupState, PullRequest, OLLAMA_DEFAULT_BASE,
 };
 
 impl LLMManagerApp {
@@ -64,42 +65,51 @@ impl LLMManagerApp {
         });
     }
 
-    // ── Setup / repair ────────────────────────────────────────────────────────
-
-    pub(super) fn do_setup(&self, ctx: egui::Context) {
+    pub(super) fn do_open_admin_ui(&self, ctx: egui::Context, ui_url: String) {
         let state = Arc::clone(&self.state);
+        let cfg_fallback = self.config.clone();
         {
             let mut s = state.lock().unwrap();
-            s.setup_in_progress = true;
-            s.console.push_line("── Starting setup ──".to_string());
+            s.litellm_starting = true;
+            s.console.push_line("── Opening LiteLLM Admin UI ──".to_string());
         }
         ctx.request_repaint();
+
         thread::spawn(move || {
-            let stdin_slot = state.lock().unwrap().console.stdin_slot();
-            let state_log = Arc::clone(&state);
-            let ctx_log = ctx.clone();
-            let result =
-                setup::run_setup_logged(false, &stdin_slot, move |msg: String| {
-                    state_log.lock().unwrap().console.push_line(msg);
-                    ctx_log.request_repaint();
-                });
-            let mut s = state.lock().unwrap();
-            s.setup_in_progress = false;
-            s.setup_ready = setup::is_ready();
-            if let Err(ref e) = result {
-                tracing::error!("Setup failed: {e}");
-                s.console.push_line(format!("✗ Setup failed: {e}"));
-            } else {
-                tracing::info!("Setup complete");
-                s.console
-                    .push_line("✓ Setup complete — you can now start LiteLLM.".to_string());
+            let cfg_path = config_path();
+            let cfg = AppConfig::load(&cfg_path).unwrap_or(cfg_fallback);
+
+            // Start or restart LiteLLM as needed.
+            // process::start handles ensure_database_ready internally.
+            let running = state.lock().unwrap().litellm_pid_alive;
+            if !running {
+                state.lock().unwrap().console.push_line("Starting LiteLLM…".to_string());
+                if let Err(e) = process::start(&cfg, false) {
+                    state.lock().unwrap().console.push_line(format!("✗ Start failed: {e}"));
+                    state.lock().unwrap().litellm_starting = false;
+                    ctx.request_repaint();
+                    return;
+                }
             }
-            // Re-run component check so the repair banner updates
-            drop(s);
-            start_component_check(Arc::clone(&state), ctx.clone());
+
+            let base_url = ui_url.trim_end_matches("/ui").to_string();
+            match health::wait_until_ready(&base_url, 20, std::time::Duration::from_millis(500)) {
+                Ok(true) => {}
+                _ => state.lock().unwrap().console.push_line(
+                    "LiteLLM started, but health check is still warming up.".to_string(),
+                ),
+            }
+
+            if let Err(e) = open::that(&ui_url) {
+                state.lock().unwrap().console.push_line(format!("✗ Could not open admin UI: {e}"));
+            }
+
+            state.lock().unwrap().litellm_starting = false;
             ctx.request_repaint();
         });
     }
+
+    // ── Setup / repair ────────────────────────────────────────────────────────
 
     pub(super) fn do_repair(&self, ctx: egui::Context) {
         let state = Arc::clone(&self.state);
@@ -114,11 +124,10 @@ impl LLMManagerApp {
             let stdin_slot = state.lock().unwrap().console.stdin_slot();
             let state_log = Arc::clone(&state);
             let ctx_log = ctx.clone();
-            let result =
-                setup::repair_missing(&stdin_slot, move |msg: String| {
-                    state_log.lock().unwrap().console.push_line(msg);
-                    ctx_log.request_repaint();
-                });
+            let result = setup::repair_missing(&stdin_slot, move |msg: String| {
+                state_log.lock().unwrap().console.push_line(msg);
+                ctx_log.request_repaint();
+            });
             let mut s = state.lock().unwrap();
             s.setup_in_progress = false;
             s.setup_ready = setup::is_ready();
@@ -203,7 +212,11 @@ impl LLMManagerApp {
         ollama_tag: String,
         ollama_base: String,
     ) {
-        let req = PullRequest { model_name, ollama_tag, ollama_base };
+        let req = PullRequest {
+            model_name,
+            ollama_tag,
+            ollama_base,
+        };
         let mut s = self.state.lock().unwrap();
         if s.active_pull_name.is_some() {
             s.pull_queue.push_back(req);
@@ -213,12 +226,7 @@ impl LLMManagerApp {
         }
     }
 
-    pub(super) fn do_add_model(
-        &mut self,
-        ctx: egui::Context,
-        model_name: String,
-        tag: String,
-    ) {
+    pub(super) fn do_add_model(&mut self, ctx: egui::Context, model_name: String, tag: String) {
         let ollama_tag = format!("{}:{}", model_name, tag);
         if super::already_configured(&self.config, &ollama_tag) {
             return;
@@ -229,12 +237,11 @@ impl LLMManagerApp {
         } else {
             model_name.clone()
         };
-        let display_name =
-            if !self.config.models.iter().any(|m| m.name == base_name) {
-                base_name
-            } else {
-                format!("{}-{}", base_name, tag)
-            };
+        let display_name = if !self.config.models.iter().any(|m| m.name == base_name) {
+            base_name
+        } else {
+            format!("{}-{}", base_name, tag)
+        };
 
         self.config.models.push(ModelConfig {
             name: display_name.clone(),
@@ -245,7 +252,11 @@ impl LLMManagerApp {
             ..Default::default()
         });
         if let Err(e) = self.config.save(&config_path()) {
-            eprintln!("Failed to save config: {e}");
+            self.state
+                .lock()
+                .unwrap()
+                .console
+                .push_line(format!("✗ Failed to save config: {e}"));
             return;
         }
 
@@ -258,10 +269,7 @@ impl LLMManagerApp {
                 ollama_base: OLLAMA_DEFAULT_BASE.to_string(),
                 size_hint: String::new(),
                 backend: BackendType::Ollama,
-                status: ModelStatus::Pulling {
-                    fraction: 0.0,
-                    text: "Preparing…".to_string(),
-                },
+                status: ModelStatus::Unknown,
                 size_bytes: 0,
                 digest: String::new(),
                 update_available: None,
@@ -269,17 +277,14 @@ impl LLMManagerApp {
                 available_tags: None,
                 tags_loading: true,
             });
+            s.console.push_line(format!(
+                "Added {display_name} to configured models. Use its Download button to pull it."
+            ));
         }
-
-        self.do_pull_spec(
-            ctx.clone(),
-            display_name.clone(),
-            ollama_tag,
-            OLLAMA_DEFAULT_BASE.to_string(),
-        );
+        ctx.request_repaint();
 
         // Fetch tags for the new model in the background so size pills appear
-        // after the download finishes without requiring a restart.
+        // without requiring a restart.
         {
             let state2 = Arc::clone(&self.state);
             let ctx2 = ctx.clone();
@@ -287,8 +292,7 @@ impl LLMManagerApp {
             let dname = display_name.clone();
             thread::spawn(move || {
                 let tags = ollama::list_registry_tags(&family).unwrap_or_default();
-                let description =
-                    ollama::fetch_model_description(&family).unwrap_or_default();
+                let description = ollama::fetch_model_description(&family).unwrap_or_default();
                 let mut s = state2.lock().unwrap();
                 if let Some(m) = s.models.iter_mut().find(|m| m.name == dname) {
                     m.available_tags = Some(tags);
@@ -312,11 +316,16 @@ impl LLMManagerApp {
         &mut self,
         ctx: egui::Context,
         display_name: String,
-        old_ollama_model: String,
+        _old_ollama_model: String,
         new_ollama_model: String,
     ) {
         // Update config
-        if let Some(m) = self.config.models.iter_mut().find(|m| m.name == display_name) {
+        if let Some(m) = self
+            .config
+            .models
+            .iter_mut()
+            .find(|m| m.name == display_name)
+        {
             m.ollama_model = new_ollama_model.clone();
             m.size_hint = String::new();
         }
@@ -328,93 +337,27 @@ impl LLMManagerApp {
             if let Some(m) = s.models.iter_mut().find(|m| m.name == display_name) {
                 m.ollama_model = new_ollama_model.clone();
                 m.size_hint = String::new();
-                m.status = ModelStatus::Pulling {
-                    fraction: 0.0,
-                    text: "Switching size…".to_string(),
-                };
+                m.status = ModelStatus::NotFound;
+                m.size_bytes = 0;
+                m.digest = String::new();
+                m.update_available = None;
             }
+            s.console.push_line(format!(
+                "Switched {display_name} to {new_ollama_model}. Use its Download button to pull it."
+            ));
         }
         ctx.request_repaint();
-
-        let is_loaded = self
-            .state
-            .lock()
-            .unwrap()
-            .ollama_loaded
-            .iter()
-            .any(|l| ollama::tag_matches(&l.name, &old_ollama_model));
-
-        let ollama_base = self
-            .state
-            .lock()
-            .unwrap()
-            .models
-            .iter()
-            .find(|m| m.name == display_name)
-            .map(|m| m.ollama_base.clone())
-            .unwrap_or_else(|| OLLAMA_DEFAULT_BASE.to_string());
-
-        let state = Arc::clone(&self.state);
-        let name = display_name.clone();
-        let new_model = new_ollama_model.clone();
-        let ctx_for_restart = ctx.clone();
-
-        thread::spawn(move || {
-            // 1. Evict old model if loaded
-            if is_loaded {
-                let _ = ollama::unload_model(&ollama_base, &old_ollama_model);
-                thread::sleep(Duration::from_millis(800));
-            }
-
-            // 2. Delete old model (ignore error if not downloaded)
-            let _ = ollama::delete_model(&ollama_base, &old_ollama_model);
-
-            // 3. Pull the new size
-            let name_cb = name.clone();
-            let state_cb = Arc::clone(&state);
-            let ctx_cb = ctx.clone();
-
-            let cancel = std::sync::atomic::AtomicBool::new(false);
-            let result = ollama::pull_model(
-                &ollama_base,
-                &new_model,
-                &cancel,
-                move |frac, text: &str| {
-                    let mut s = state_cb.lock().unwrap();
-                    if let Some(m) = s.models.iter_mut().find(|m| m.name == name_cb) {
-                        m.status = ModelStatus::Pulling {
-                            fraction: frac,
-                            text: text.to_string(),
-                        };
-                    }
-                    drop(s);
-                    ctx_cb.request_repaint();
-                },
-            );
-
-            let mut s = state.lock().unwrap();
-            if let Some(m) = s.models.iter_mut().find(|m| m.name == name) {
-                m.status = match result {
-                    Ok(()) => ModelStatus::Available,
-                    Err(e) => ModelStatus::PullError(e.to_string()),
-                };
-            }
-            drop(s);
-            ctx.request_repaint();
-        });
-
-        // Restart LiteLLM so the config change propagates
-        let is_running = self.state.lock().unwrap().litellm_pid_alive;
-        if is_running {
-            self.do_restart(ctx_for_restart);
-        }
     }
 
     pub(super) fn do_regenerate_key(&mut self, ctx: egui::Context) {
         self.config.server.api_key = crate::config::generate_api_key();
         self.key_revealed = false;
         if let Err(e) = self.config.save(&config_path()) {
-            eprintln!("Failed to save config after key rotation: {e}");
+            self.state
+                .lock()
+                .unwrap()
+                .console
+                .push_line(format!("✗ Failed to save config after key rotation: {e}"));
             return;
         }
         if self.state.lock().unwrap().litellm_pid_alive {
@@ -448,7 +391,11 @@ impl LLMManagerApp {
             api_key: api_key.clone(),
         });
         if let Err(e) = self.config.save(&config_path()) {
-            eprintln!("Failed to save config: {e}");
+            self.state
+                .lock()
+                .unwrap()
+                .console
+                .push_line(format!("✗ Failed to save config: {e}"));
             return;
         }
 
@@ -479,6 +426,133 @@ impl LLMManagerApp {
         } else {
             ctx.request_repaint();
         }
+    }
+
+    // ── PostgreSQL setup ──────────────────────────────────────────────────────
+
+    pub(super) fn do_setup_postgres(&self, ctx: egui::Context) {
+        let state = Arc::clone(&self.state);
+        let cfg_fallback = self.config.clone();
+
+        state.lock().unwrap().pg_setup = PgSetupState::Working("Checking for PostgreSQL…".into());
+        ctx.request_repaint();
+
+        thread::spawn(move || {
+            // Log callback: writes to both console and the status label.
+            let state2 = Arc::clone(&state);
+            let ctx2 = ctx.clone();
+            let log = move |msg: String| {
+                let mut s = state2.lock().unwrap();
+                s.console.push_line(msg.clone());
+                s.pg_setup = PgSetupState::Working(msg);
+                drop(s);
+                ctx2.request_repaint();
+            };
+
+            // Resolve a DATABASE_URL based on what we find.
+            let url: Option<String> = match database::detect(&log) {
+                database::Detection::LocalPostgresReachable => {
+                    // Port 5432 is open. Use the already-configured URL if present,
+                    // otherwise default to the embedded credentials.
+                    let cfg_path = crate::config::config_path();
+                    let existing = crate::config::AppConfig::load(&cfg_path)
+                        .ok()
+                        .and_then(|c| c.server.database_url);
+                    if existing.is_some() {
+                        log("Using existing DATABASE_URL.".into());
+                        existing
+                    } else {
+                        log("PostgreSQL found — saving default connection URL.".into());
+                        Some(database::embedded_db_url())
+                    }
+                }
+                database::Detection::EmbeddedNotRunning => {
+                    log("Starting embedded PostgreSQL…".into());
+                    match database::start_embedded_postgres(&log) {
+                        Ok(url) => Some(url),
+                        Err(e) => {
+                            state.lock().unwrap().pg_setup = PgSetupState::Failed(e.to_string());
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
+                database::Detection::LocalPostgresInstalledNotRunning => {
+                    state.lock().unwrap().pg_setup = PgSetupState::PostgresFound;
+                    state.lock().unwrap().console.push_line(
+                        "PostgreSQL is installed but not running. \
+                         Please start PostgreSQL, then click 'Set up PostgreSQL' again."
+                            .into(),
+                    );
+                    ctx.request_repaint();
+                    return;
+                }
+                database::Detection::Missing => {
+                    log("PostgreSQL not found — downloading and installing embedded PostgreSQL (~350 MB)…".into());
+                    match database::install_embedded_postgres(&log) {
+                        Ok(url) => Some(url),
+                        Err(e) => {
+                            state.lock().unwrap().pg_setup = PgSetupState::Failed(e.to_string());
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
+            };
+
+            // Save URL to config, then restart LiteLLM if it was running.
+            if let Some(url) = url {
+                let cfg_path = crate::config::config_path();
+                let mut cfg =
+                    crate::config::AppConfig::load(&cfg_path).unwrap_or(cfg_fallback);
+                cfg.server.database_url = Some(url.clone());
+                match cfg.save(&cfg_path) {
+                    Err(e) => {
+                        state.lock().unwrap().console.push_line(
+                            format!("✗ Could not save config: {e}"),
+                        );
+                        state.lock().unwrap().pg_setup = PgSetupState::Failed(e.to_string());
+                    }
+                    Ok(()) => {
+                        state.lock().unwrap().console.push_line(
+                            "✓ DATABASE_URL saved. Start LiteLLM to apply the schema.".into(),
+                        );
+                        state.lock().unwrap().pg_setup =
+                            PgSetupState::Ready("PostgreSQL is ready.".into());
+
+                        let running = state.lock().unwrap().litellm_pid_alive;
+                        if running {
+                            state.lock().unwrap().console.push_line(
+                                "Restarting LiteLLM with new database URL…".into(),
+                            );
+                            ctx.request_repaint();
+                            if let Ok(fresh) = crate::config::AppConfig::load(&cfg_path) {
+                                if let Err(e) = process::restart(&fresh) {
+                                    state.lock().unwrap().console.push_line(
+                                        format!("✗ Restart failed: {e}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn do_download_postgres(&self, ctx: egui::Context) {
+        let url = database::postgresql_download_url();
+        self.state.lock().unwrap().console.push_line(
+            format!("Opening PostgreSQL download page: {url}"),
+        );
+        if let Err(e) = open::that(url) {
+            self.state.lock().unwrap().console.push_line(
+                format!("Could not open PostgreSQL download page: {e}"),
+            );
+        }
+        ctx.request_repaint();
     }
 
     pub(super) fn do_unload(&self, ctx: egui::Context, ollama_model: String) {

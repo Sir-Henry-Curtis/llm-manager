@@ -137,7 +137,10 @@ pub fn list_popular_families(gpu_total_mb: u64) -> Result<Vec<RegistryModel>> {
 
         // Split "gemma3:4b" → family="gemma3", tag="4b"
         let (family, tag) = match full_name.find(':') {
-            Some(pos) => (full_name[..pos].to_string(), full_name[pos + 1..].to_string()),
+            Some(pos) => (
+                full_name[..pos].to_string(),
+                full_name[pos + 1..].to_string(),
+            ),
             None => (full_name.clone(), String::new()),
         };
 
@@ -179,7 +182,11 @@ pub fn list_registry_tags(model_name: &str) -> Result<Vec<String>> {
             let gt = chunk.find('>')?;
             let lt = chunk[gt..].find('<')?;
             let tag = chunk[gt + 1..gt + lt].trim().to_string();
-            if tag.is_empty() { None } else { Some(tag) }
+            if tag.is_empty() {
+                None
+            } else {
+                Some(tag)
+            }
         })
         .collect();
 
@@ -213,7 +220,11 @@ pub fn estimate_vram_gb(tag: &str) -> Option<f32> {
                 if matches!(after, 0 | b'-' | b'_' | b':' | b'.') {
                     if let Ok(params) = lower[start..i].parse::<f32>() {
                         // 't' = trillion parameters; scale accordingly
-                        let billions = if suffix == b't' { params * 1000.0 } else { params };
+                        let billions = if suffix == b't' {
+                            params * 1000.0
+                        } else {
+                            params
+                        };
                         return Some(billions * 0.6);
                     }
                 }
@@ -234,10 +245,7 @@ pub fn is_online(base: &str) -> bool {
 }
 
 pub fn list_local_models(base: &str) -> Result<Vec<LocalModel>> {
-    let resp: TagsResponse = client(5)
-        .get(format!("{}/api/tags", base))
-        .send()?
-        .json()?;
+    let resp: TagsResponse = client(5).get(format!("{}/api/tags", base)).send()?.json()?;
     Ok(resp
         .models
         .into_iter()
@@ -353,10 +361,7 @@ pub fn list_loaded_models(base: &str) -> Result<Vec<LoadedModel>> {
         size_vram: u64,
     }
 
-    let resp: Resp = client(5)
-        .get(format!("{}/api/ps", base))
-        .send()?
-        .json()?;
+    let resp: Resp = client(5).get(format!("{}/api/ps", base)).send()?.json()?;
 
     Ok(resp
         .models
@@ -433,7 +438,7 @@ fn decode_html_entities(s: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct HfModel {
-    pub model_id: String,  // "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"
+    pub model_id: String, // "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"
     pub downloads: u64,
 }
 
@@ -459,13 +464,10 @@ pub fn extract_quant_label(filename: &str) -> String {
     let stem = filename.trim_end_matches(".gguf");
     let upper = stem.to_uppercase();
     for q in &[
-        "Q2_K_L", "Q3_K_XL", "Q3_K_L", "Q3_K_M", "Q3_K_S",
-        "Q4_K_XL", "Q4_K_L", "Q4_K_M", "Q4_K_S", "Q4_0", "Q4_1",
-        "Q5_K_M", "Q5_K_S", "Q5_0", "Q5_1",
-        "Q6_K_L", "Q6_K", "Q8_0",
-        "IQ1_S", "IQ1_M", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS",
-        "IQ3_M", "IQ3_S", "IQ3_XS", "IQ3_XXS", "IQ4_NL", "IQ4_XS",
-        "BF16", "F16", "FP16",
+        "Q2_K_L", "Q3_K_XL", "Q3_K_L", "Q3_K_M", "Q3_K_S", "Q4_K_XL", "Q4_K_L", "Q4_K_M", "Q4_K_S",
+        "Q4_0", "Q4_1", "Q5_K_M", "Q5_K_S", "Q5_0", "Q5_1", "Q6_K_L", "Q6_K", "Q8_0", "IQ1_S",
+        "IQ1_M", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_M", "IQ3_S", "IQ3_XS", "IQ3_XXS",
+        "IQ4_NL", "IQ4_XS", "BF16", "F16", "FP16",
     ] {
         if upper.contains(q) {
             return q.to_string();
@@ -521,12 +523,16 @@ fn parse_hf_models(json: &serde_json::Value) -> Result<Vec<HfModel>> {
     Ok(arr
         .into_iter()
         .filter_map(|v| {
-            let model_id = v.get("id")
+            let model_id = v
+                .get("id")
                 .or_else(|| v.get("modelId"))
                 .and_then(|n| n.as_str())?
                 .to_string();
             let downloads = v.get("downloads").and_then(|d| d.as_u64()).unwrap_or(0);
-            Some(HfModel { model_id, downloads })
+            Some(HfModel {
+                model_id,
+                downloads,
+            })
         })
         .collect())
 }
@@ -557,7 +563,10 @@ fn list_hf_repo_files_at(hf_base: &str, model_id: &str) -> Result<Vec<HfFile>> {
                 return None;
             }
             let size = s.get("size").and_then(|sz| sz.as_u64()).unwrap_or(0);
-            Some(HfFile { rfilename: name.to_string(), size_bytes: size })
+            Some(HfFile {
+                rfilename: name.to_string(),
+                size_bytes: size,
+            })
         })
         .collect();
 
@@ -785,7 +794,10 @@ mod tests {
 
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let mut fractions: Vec<f32> = vec![];
-        pull_model(&server.url(), "test-model", &cancel, |f, _| fractions.push(f)).unwrap();
+        pull_model(&server.url(), "test-model", &cancel, |f, _| {
+            fractions.push(f)
+        })
+        .unwrap();
 
         assert!(fractions.contains(&0.5));
         // final "complete" callback always fires at 1.0
@@ -911,13 +923,15 @@ mod tests {
             .mock("GET", mockito::Matcher::Any)
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{
+            .with_body(
+                r#"{
                 "siblings": [
                     {"rfilename": "README.md", "size": 1000},
                     {"rfilename": "model-Q8_0.gguf", "size": 8000000000},
                     {"rfilename": "model-Q4_K_M.gguf", "size": 4000000000}
                 ]
-            }"#)
+            }"#,
+            )
             .create();
 
         let files = list_hf_repo_files_at(&server.url(), "test/repo").unwrap();

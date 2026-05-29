@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 mod actions;
+pub(super) mod ansi;
 mod backends_ui;
 mod background;
 mod console_ui;
@@ -15,8 +16,8 @@ mod setup_ui;
 // Bring background thread launchers into this module's namespace so update()
 // can call them as plain functions without a module prefix.
 use background::{
-    start_component_check, start_hf_popular_fetch, start_log_tail, start_lmstudio_scan,
-    start_model_tags_fetch, start_popular_fetch, start_status_polling,
+    start_app_log_forwarder, start_hf_popular_fetch, start_lmstudio_scan, start_log_tail,
+    start_model_tags_fetch, start_popular_fetch, start_startup_checks, start_status_polling,
 };
 
 // ---------------------------------------------------------------------------
@@ -57,7 +58,18 @@ pub(crate) enum McpTransport {
 pub(crate) enum SettingsTab {
     Components,
     Server,
+    BackendModels,
     Advanced,
+}
+
+/// Tracks the state of the one-click PostgreSQL setup flow.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PgSetupState {
+    Idle,
+    Working(String),
+    PostgresFound,
+    Ready(String),
+    Failed(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -164,12 +176,12 @@ pub struct GuiState {
     /// Cancel flag wired to the currently-running pull thread.
     pub active_cancel: Option<Arc<AtomicBool>>,
     // Deferred actions processed in update()
-    pub pending_add: Option<(String, String)>,            // (model_name, tag)
-    pub pending_unload: Option<String>,                   // ollama_model string
+    pub pending_add: Option<(String, String)>, // (model_name, tag)
+    pub pending_unload: Option<String>,        // ollama_model string
     pub pending_switch: Option<(String, String, String)>, // (display_name, old_model, new_model)
-    pub pending_cpu_warning: Option<(String, String)>,    // (model_name, tag) → opens modal
-    pub pending_remove: Option<String>,                   // display_name → remove from config
-    pub pending_remove_mcp: Option<String>,               // mcp server name → remove from config
+    pub pending_cpu_warning: Option<(String, String)>, // (model_name, tag) → opens modal
+    pub pending_remove: Option<String>,        // display_name → remove from config
+    pub pending_remove_mcp: Option<String>,    // mcp server name → remove from config
     // HuggingFace Hub
     pub hf_search_query: String,
     pub hf_search_trigger: bool,
@@ -195,6 +207,7 @@ pub struct GuiState {
     // LM Studio models discovered on disk (populated once at startup)
     pub lmstudio_models: Vec<crate::backends::LmStudioModel>,
     pub lmstudio_scan_done: bool,
+    pub pg_setup: PgSetupState,
 }
 
 impl GuiState {
@@ -275,6 +288,7 @@ impl GuiState {
             backend_health: HashMap::new(),
             lmstudio_models: Vec::new(),
             lmstudio_scan_done: false,
+            pg_setup: PgSetupState::Idle,
         }
     }
 }
@@ -290,7 +304,7 @@ pub struct LLMManagerApp {
     popular_fetch_started: bool,
     model_tags_fetch_started: bool,
     hf_popular_fetch_started: bool,
-    component_check_started: bool,
+    startup_checks_started: bool,
     pub(super) db_url: String,
     /// Model pending CPU-only confirmation: (model_name, tag)
     pub(super) cpu_warning_modal: Option<(String, String)>,
@@ -310,6 +324,14 @@ pub struct LLMManagerApp {
     pub(super) log_level_filter: LogLevel,
     pub(super) log_model_filter: String,
     pub(super) console_input: String,
+    // Console smart-scroll state
+    pub(super) console_at_bottom: bool,
+    pub(super) console_prev_line_count: usize,
+    pub(super) console_unread_count: usize,
+    pub(super) console_scroll_to_bottom: bool,
+    // Console input history (up/down arrow navigation)
+    pub(super) console_history: Vec<String>,
+    pub(super) console_history_idx: Option<usize>,
     log_tail_started: bool,
     // "Add Backend Model" form state
     pub(super) add_backend_name: String,
@@ -322,13 +344,19 @@ pub struct LLMManagerApp {
 }
 
 impl LLMManagerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, config: AppConfig) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: AppConfig,
+        log_rx: std::sync::mpsc::Receiver<String>,
+    ) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         cc.egui_ctx.set_style(style);
 
         let state = Arc::new(Mutex::new(GuiState::from_config(&config)));
         state.lock().unwrap().gpu_info = gpu::detect();
+
+        start_app_log_forwarder(log_rx, Arc::clone(&state), cc.egui_ctx.clone());
 
         let db_url = config.server.database_url.clone().unwrap_or_default();
 
@@ -339,7 +367,7 @@ impl LLMManagerApp {
             popular_fetch_started: false,
             model_tags_fetch_started: false,
             hf_popular_fetch_started: false,
-            component_check_started: false,
+            startup_checks_started: false,
             db_url,
             cpu_warning_modal: None,
             mcp_new_name: String::new(),
@@ -354,6 +382,12 @@ impl LLMManagerApp {
             log_level_filter: LogLevel::All,
             log_model_filter: String::new(),
             console_input: String::new(),
+            console_at_bottom: true,
+            console_prev_line_count: 0,
+            console_unread_count: 0,
+            console_scroll_to_bottom: false,
+            console_history: Vec::new(),
+            console_history_idx: None,
             log_tail_started: false,
             add_backend_name: String::new(),
             add_backend_model: String::new(),
@@ -388,9 +422,13 @@ impl eframe::App for LLMManagerApp {
             self.log_tail_started = true;
             start_log_tail(Arc::clone(&self.state), ctx.clone());
         }
-        if !self.component_check_started {
-            self.component_check_started = true;
-            start_component_check(Arc::clone(&self.state), ctx.clone());
+        if !self.startup_checks_started {
+            self.startup_checks_started = true;
+            start_startup_checks(
+                Arc::clone(&self.state),
+                ctx.clone(),
+                self.config.clone(),
+            );
         }
         if !self.lmstudio_scan_started {
             self.lmstudio_scan_started = true;
@@ -433,8 +471,26 @@ impl eframe::App for LLMManagerApp {
                     } else {
                         (Color32::LIGHT_RED, "Stopped")
                     };
-                    ui.label(format!("LiteLLM — {label}"));
-                    led(ui, color);
+                    let ollama_color = if s.ollama_online {
+                        Color32::GREEN
+                    } else {
+                        Color32::LIGHT_RED
+                    };
+                    let ollama_label = if s.ollama_online {
+                        "Ollama — Online"
+                    } else {
+                        "Ollama — Offline"
+                    };
+
+                    ui.horizontal(|ui| {
+                        led(ui, ollama_color);
+                        ui.label(ollama_label);
+                    });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        led(ui, color);
+                        ui.label(format!("LiteLLM — {label}"));
+                    });
                 });
             });
 
@@ -477,7 +533,7 @@ impl eframe::App for LLMManagerApp {
         egui::TopBottomPanel::bottom("console_panel")
             .resizable(true)
             .min_height(120.0)
-            .max_height(500.0)
+            .default_height(200.0)
             .show(ctx, |ui| {
                 self.draw_console_panel(ui, ctx);
             });
@@ -492,11 +548,7 @@ impl eframe::App for LLMManagerApp {
                     self.draw_repair_banner(ui, ctx);
                     self.draw_proxy_controls(ui, ctx);
                     ui.add_space(8.0);
-                    self.draw_setup_section(ui, ctx);
-                    ui.add_space(8.0);
                     self.draw_models_section(ui, ctx);
-                    ui.add_space(8.0);
-                    self.draw_backends_section(ui, ctx);
                     ui.add_space(8.0);
                     self.draw_mcp_section(ui);
                     ui.add_space(8.0);
@@ -563,14 +615,14 @@ impl eframe::App for LLMManagerApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "It will run on CPU only, which will be significantly slower \
-                             than GPU inference.",
+                            "If downloaded, it will run on CPU only, which will be significantly \
+                             slower than GPU inference.",
                         )
                         .weak(),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Download anyway (CPU only)").clicked() {
+                        if ui.button("Add anyway (CPU only)").clicked() {
                             confirmed = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -597,10 +649,14 @@ fn led(ui: &mut egui::Ui, color: Color32) {
     if ui.is_rect_visible(rect) {
         let c = rect.center();
         let r = 4.5_f32;
-        ui.painter().circle_filled(c, r + 2.5, color.linear_multiply(0.18));
-        ui.painter().circle_filled(c, r, color);
         ui.painter()
-            .circle_filled(c + egui::vec2(-1.3, -1.3), r * 0.32, Color32::from_white_alpha(150));
+            .circle_filled(c, r + 2.5, color.linear_multiply(0.18));
+        ui.painter().circle_filled(c, r, color);
+        ui.painter().circle_filled(
+            c + egui::vec2(-1.3, -1.3),
+            r * 0.32,
+            Color32::from_white_alpha(150),
+        );
     }
 }
 
@@ -609,7 +665,8 @@ fn led_off(ui: &mut egui::Ui, color: Color32) {
     if ui.is_rect_visible(rect) {
         let c = rect.center();
         let r = 4.5_f32;
-        ui.painter().circle_filled(c, r, Color32::from_rgb(45, 45, 45));
+        ui.painter()
+            .circle_filled(c, r, Color32::from_rgb(45, 45, 45));
         ui.painter()
             .circle_stroke(c, r, egui::Stroke::new(1.0, color.linear_multiply(0.45)));
     }
@@ -620,7 +677,11 @@ fn draw_vram_bar(ui: &mut egui::Ui, gpu: &gpu::GpuInfo, loaded: &[ollama::Loaded
     let total = gpu.total_mb as f32;
     let free = gpu.free_mb as f32;
     let used = (total - free).max(0.0);
-    let ollama: f32 = loaded.iter().map(|m| m.size_vram_mb as f32).sum::<f32>().min(used);
+    let ollama: f32 = loaded
+        .iter()
+        .map(|m| m.size_vram_mb as f32)
+        .sum::<f32>()
+        .min(used);
     let other = (used - ollama).max(0.0);
 
     let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 14.0), egui::Sense::hover());
@@ -646,10 +707,7 @@ fn draw_vram_bar(ui: &mut egui::Ui, gpu: &gpu::GpuInfo, loaded: &[ollama::Loaded
         let of = (ollama / total).min(1.0);
         let xf = (other / total).min(1.0 - of);
         p.rect_filled(
-            egui::Rect::from_min_size(
-                rect.min + egui::vec2(w * of, 0.0),
-                egui::vec2(w * xf, h),
-            ),
+            egui::Rect::from_min_size(rect.min + egui::vec2(w * of, 0.0), egui::vec2(w * xf, h)),
             egui::CornerRadius::ZERO,
             Color32::from_rgb(200, 140, 40),
         );
@@ -749,7 +807,11 @@ fn pill_color(too_large: bool) -> Color32 {
 fn pill(ui: &mut egui::Ui, label: &str, too_large: bool) -> egui::Response {
     let color = pill_color(too_large);
     let text = RichText::new(label).small().color(Color32::WHITE);
-    ui.add(egui::Button::new(text).fill(color).corner_radius(egui::CornerRadius::same(10)))
+    ui.add(
+        egui::Button::new(text)
+            .fill(color)
+            .corner_radius(egui::CornerRadius::same(10)),
+    )
 }
 
 fn pill_selected(ui: &mut egui::Ui, label: &str, too_large: bool) -> egui::Response {
@@ -760,7 +822,11 @@ fn pill_selected(ui: &mut egui::Ui, label: &str, too_large: bool) -> egui::Respo
         (base.b() as u16 + 60).min(255) as u8,
     );
     let text = RichText::new(label).small().color(Color32::WHITE).strong();
-    ui.add(egui::Button::new(text).fill(color).corner_radius(egui::CornerRadius::same(10)))
+    ui.add(
+        egui::Button::new(text)
+            .fill(color)
+            .corner_radius(egui::CornerRadius::same(10)),
+    )
 }
 
 fn pill_button(ui: &mut egui::Ui, label: &str, too_large: bool) -> (egui::Response, bool) {

@@ -5,9 +5,11 @@
     windows_subsystem = "windows"
 )]
 
+mod app_log;
 mod backends;
 mod config;
 mod console;
+mod database;
 mod gpu;
 mod gui;
 mod health;
@@ -147,6 +149,9 @@ enum ConfigCommands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if !matches!(&cli.command, None | Some(Commands::Gui)) {
+        app_log::init_cli();
+    }
     match cli.command {
         None | Some(Commands::Gui) => cmd_gui(),
         Some(Commands::Setup { force }) => cmd_setup(force),
@@ -167,9 +172,12 @@ fn main() -> Result<()> {
             ConfigCommands::RemoveModel { name } => cmd_config_remove_model(name),
             ConfigCommands::ShowLitellm => cmd_config_show_litellm(),
             ConfigCommands::ListMcp => cmd_config_list_mcp(),
-            ConfigCommands::AddMcpServer { name, url, command, args } => {
-                cmd_config_add_mcp_server(name, url, command, args)
-            }
+            ConfigCommands::AddMcpServer {
+                name,
+                url,
+                command,
+                args,
+            } => cmd_config_add_mcp_server(name, url, command, args),
             ConfigCommands::RemoveMcpServer { name } => cmd_config_remove_mcp_server(name),
         },
     }
@@ -201,22 +209,55 @@ fn init_file_logging() {
         .init();
 }
 
+// Embed the application icon at compile time (Windows only).
+// The ico file must be present in the project root; it is excluded from
+// non-Windows builds via the cfg attribute so cross-compilation still works.
+#[cfg(windows)]
+const ICON_BYTES: &[u8] = include_bytes!("../artificial-intelligence.ico");
+
+/// Load the embedded .ico and return egui IconData for the largest image in it.
+fn load_icon() -> Option<egui::IconData> {
+    #[cfg(windows)]
+    {
+        let dir = ico::IconDir::read(std::io::Cursor::new(ICON_BYTES)).ok()?;
+        let entry = dir
+            .entries()
+            .iter()
+            .max_by_key(|e| u32::from(e.width()) * u32::from(e.height()))?;
+        let img = entry.decode().ok()?;
+        return Some(egui::IconData {
+            rgba: img.rgba_data().to_vec(),
+            width: img.width(),
+            height: img.height(),
+        });
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 fn cmd_gui() -> Result<()> {
+    let log_rx = app_log::init_gui();
     init_file_logging();
     tracing::info!("llm-manager {} starting", env!("CARGO_PKG_VERSION"));
 
     let cfg = load_or_default()?;
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("llm-manager")
+        .with_inner_size([900.0, 650.0])
+        .with_min_inner_size([600.0, 420.0]);
+    if let Some(icon) = load_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("llm-manager")
-            .with_inner_size([900.0, 650.0])
-            .with_min_inner_size([600.0, 420.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "llm-manager",
         options,
-        Box::new(move |cc| Ok(Box::new(gui::LLMManagerApp::new(cc, cfg)))),
+        Box::new(move |cc| Ok(Box::new(gui::LLMManagerApp::new(cc, cfg, log_rx)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
 }
@@ -227,12 +268,12 @@ fn cmd_setup(force: bool) -> Result<()> {
 
 fn cmd_start(follow: bool) -> Result<()> {
     if !setup::is_ready() {
-        println!(
-            "{} LiteLLM environment not set up. Running setup first...\n",
+        app_log::push(format!(
+            "{} LiteLLM environment not set up. Running setup first...",
             "!".yellow().bold()
-        );
+        ));
         setup::run_setup(false)?;
-        println!();
+        app_log::push("");
     }
     let cfg = load_or_default()?;
     process::start(&cfg, follow)
@@ -258,7 +299,11 @@ fn cmd_status() -> Result<()> {
 fn cmd_logs(lines: usize) -> Result<()> {
     let log = data_dir().join("litellm.log");
     if !log.exists() {
-        println!("{} No log file found at {}.", "!".yellow(), log.display());
+        app_log::push(format!(
+            "{} No log file found at {}.",
+            "!".yellow(),
+            log.display()
+        ));
         return Ok(());
     }
 
@@ -277,18 +322,21 @@ fn cmd_config_show(reveal: bool) -> Result<()> {
     let key_display = if reveal {
         cfg.server.api_key.clone()
     } else {
-        format!("{}…  (use --reveal to show full key)", &cfg.server.api_key[..8.min(cfg.server.api_key.len())])
+        format!(
+            "{}…  (use --reveal to show full key)",
+            &cfg.server.api_key[..8.min(cfg.server.api_key.len())]
+        )
     };
-    println!("{}", "=== llm-manager configuration ===".bold());
-    println!("Config file : {}", config_path().display());
-    println!(
+    app_log::push(format!("{}", "=== llm-manager configuration ===".bold()));
+    app_log::push(format!("Config file : {}", config_path().display()));
+    app_log::push(format!(
         "Proxy       : http://{}:{}/v1",
         cfg.server.host, cfg.server.port
-    );
-    println!("API key     : {}\n", key_display.yellow());
-    println!("{}", "Models:".bold());
+    ));
+    app_log::push(format!("API key     : {}", key_display.yellow()));
+    app_log::push(format!("{}", "Models:".bold()));
     for m in &cfg.models {
-        println!(
+        app_log::push(format!(
             "  {:20}  ollama/{}  ({})",
             m.name.cyan(),
             m.ollama_model,
@@ -297,7 +345,7 @@ fn cmd_config_show(reveal: bool) -> Result<()> {
             } else {
                 m.description.clone()
             }
-        );
+        ));
     }
     Ok(())
 }
@@ -305,11 +353,11 @@ fn cmd_config_show(reveal: bool) -> Result<()> {
 fn cmd_config_init() -> Result<()> {
     let cfg = AppConfig::default_with_models();
     cfg.save(&config_path())?;
-    println!(
+    app_log::push(format!(
         "{} Default config written to {}",
         "✓".green().bold(),
         config_path().display()
-    );
+    ));
     Ok(())
 }
 
@@ -332,7 +380,11 @@ fn cmd_config_add_model(
         ..Default::default()
     });
     cfg.save(&config_path())?;
-    println!("{} Added model '{}'.", "✓".green().bold(), name.cyan());
+    app_log::push(format!(
+        "{} Added model '{}'.",
+        "✓".green().bold(),
+        name.cyan()
+    ));
     Ok(())
 }
 
@@ -344,30 +396,34 @@ fn cmd_config_remove_model(name: String) -> Result<()> {
         anyhow::bail!("Model '{}' not found in config.", name);
     }
     cfg.save(&config_path())?;
-    println!("{} Removed model '{}'.", "✓".green().bold(), name.cyan());
+    app_log::push(format!(
+        "{} Removed model '{}'.",
+        "✓".green().bold(),
+        name.cyan()
+    ));
     Ok(())
 }
 
 fn cmd_config_show_litellm() -> Result<()> {
     let cfg = load_or_default()?;
     let yaml = config::generate_litellm_yaml(&cfg)?;
-    println!("{}", yaml);
+    app_log::push(yaml);
     Ok(())
 }
 
 fn cmd_config_list_mcp() -> Result<()> {
     let cfg = load_or_default()?;
     if cfg.mcp_servers.is_empty() {
-        println!("No MCP servers configured.");
+        app_log::push("No MCP servers configured.");
         return Ok(());
     }
-    println!("{}", "MCP servers:".bold());
+    app_log::push(format!("{}", "MCP servers:".bold()));
     for s in &cfg.mcp_servers {
         if let Some(url) = &s.url {
-            println!("  {:20}  http  {}", s.name.cyan(), url);
+            app_log::push(format!("  {:20}  http  {}", s.name.cyan(), url));
         } else if let Some(cmd) = &s.command {
             let args = s.args.join(" ");
-            println!("  {:20}  stdio  {} {}", s.name.cyan(), cmd, args);
+            app_log::push(format!("  {:20}  stdio  {} {}", s.name.cyan(), cmd, args));
         }
     }
     Ok(())
@@ -403,7 +459,11 @@ fn cmd_config_add_mcp_server(
         env: Default::default(),
     });
     cfg.save(&config_path())?;
-    println!("{} Added MCP server '{}'.", "✓".green().bold(), name.cyan());
+    app_log::push(format!(
+        "{} Added MCP server '{}'.",
+        "✓".green().bold(),
+        name.cyan()
+    ));
     Ok(())
 }
 
@@ -415,7 +475,11 @@ fn cmd_config_remove_mcp_server(name: String) -> Result<()> {
         anyhow::bail!("MCP server '{}' not found in config.", name);
     }
     cfg.save(&config_path())?;
-    println!("{} Removed MCP server '{}'.", "✓".green().bold(), name.cyan());
+    app_log::push(format!(
+        "{} Removed MCP server '{}'.",
+        "✓".green().bold(),
+        name.cyan()
+    ));
     Ok(())
 }
 
