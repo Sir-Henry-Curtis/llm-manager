@@ -587,12 +587,19 @@ impl eframe::App for LLMManagerApp {
             .min_width(panel_w)
             .max_width(panel_w)
             .show(ctx, |ui| {
-                // ── Drag strip (left edge) ────────────────────────────────
-                let strip_rect = egui::Rect::from_min_size(
-                    ui.min_rect().min,
-                    egui::vec2(5.0, ui.available_height()),
+                // ── Left-edge drag handle ─────────────────────────────────
+                // Use `interact` (not `allocate_rect`) so the cursor is not
+                // advanced and the scroll area still gets all available space.
+                let panel_rect = ui.min_rect();
+                let handle_rect = egui::Rect::from_min_size(
+                    panel_rect.min,
+                    egui::vec2(6.0, panel_rect.height()),
                 );
-                let drag = ui.allocate_rect(strip_rect, egui::Sense::drag());
+                let drag = ui.interact(
+                    handle_rect,
+                    ui.id().with("resize"),
+                    egui::Sense::drag(),
+                );
                 if drag.hovered() || drag.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
                 }
@@ -603,9 +610,9 @@ impl eframe::App for LLMManagerApp {
                     ctx.request_repaint();
                 }
                 ui.painter().vline(
-                    strip_rect.center().x,
-                    strip_rect.y_range(),
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+                    panel_rect.left() + 1.0,
+                    panel_rect.y_range(),
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
                 );
 
                 egui::ScrollArea::vertical()
