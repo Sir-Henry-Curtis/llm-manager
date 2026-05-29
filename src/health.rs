@@ -70,7 +70,14 @@ mod tests {
         assert!(check_admin_ui_at(&server.url(), "/ui"));
     }
 
-#[test]
+    #[test]
+    fn check_admin_ui_returns_true_on_307() {
+        let mut server = mockito::Server::new();
+        let _m = server.mock("GET", "/ui").with_status(307).create();
+        assert!(check_admin_ui_at(&server.url(), "/ui"));
+    }
+
+    #[test]
     fn check_admin_ui_returns_false_on_non_200() {
         let mut server = mockito::Server::new();
         let _m = server.mock("GET", "/ui").with_status(404).create();
@@ -86,12 +93,17 @@ pub fn check_admin_ui(base_url: &str) -> bool {
 }
 
 fn check_admin_ui_at(base_url: &str, path: &str) -> bool {
+    // Do not follow redirects: /ui returns 307 → /ui/ and following it causes
+    // a TCP RST on Windows that generates noisy WinError 10054 tracebacks in
+    // the server log (Python 3.10 ProactorEventLoop doesn't suppress them).
+    // A 3xx response proves the admin UI endpoint exists and is healthy.
     reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()
         .and_then(|c| c.get(format!("{base_url}{path}")).send().ok())
-        .map(|r| r.status().is_success())
+        .map(|r| r.status().is_success() || r.status().is_redirection())
         .unwrap_or(false)
 }
 
