@@ -324,6 +324,11 @@ pub struct LLMManagerApp {
     pub(super) log_level_filter: LogLevel,
     pub(super) log_model_filter: String,
     pub(super) console_input: String,
+    // Console panel height — tracked manually so default_height stays current
+    // across repaints.  egui's internal PanelState can be evicted from the
+    // data_temp cache on certain state changes, causing it to fall back to a
+    // fixed default and visually shrink the panel.
+    pub(super) console_panel_height: f32,
     // Console smart-scroll state
     pub(super) console_at_bottom: bool,
     pub(super) console_prev_line_count: usize,
@@ -382,6 +387,7 @@ impl LLMManagerApp {
             log_level_filter: LogLevel::All,
             log_model_filter: String::new(),
             console_input: String::new(),
+            console_panel_height: 200.0,
             console_at_bottom: true,
             console_prev_line_count: 0,
             console_unread_count: 0,
@@ -530,13 +536,22 @@ impl eframe::App for LLMManagerApp {
         });
 
         // ── Console bottom panel (always-visible, user-resizable) ────────────
-        egui::TopBottomPanel::bottom("console_panel")
+        // Pass our own tracked height as default_height every frame.  egui's
+        // internal PanelState lives in data_temp and can be evicted on state
+        // mutations (model loads, polling ticks), causing the panel to snap
+        // back to a fixed default.  By keeping default_height == last rendered
+        // height the panel always restores to the right size even after eviction.
+        let panel_resp = egui::TopBottomPanel::bottom("console_panel")
             .resizable(true)
             .min_height(120.0)
-            .default_height(200.0)
+            .default_height(self.console_panel_height)
             .show(ctx, |ui| {
                 self.draw_console_panel(ui, ctx);
             });
+        let rendered_h = panel_resp.response.rect.height();
+        if rendered_h > 10.0 {
+            self.console_panel_height = rendered_h;
+        }
 
         // ── Central panel ────────────────────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
