@@ -450,6 +450,8 @@ impl HfFile {
 
     /// `true` when this file is one shard of a multi-part split.
     /// Ollama cannot pull split GGUFs (ollama/ollama#5245).
+    /// Used by M9 shard-grouping code; allow dead_code until then.
+    #[allow(dead_code)]
     pub fn is_split(&self) -> bool {
         is_split_gguf(&self.rfilename)
     }

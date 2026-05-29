@@ -182,7 +182,7 @@ fn download_and_extract_pg(log: &dyn Fn(String)) -> Result<()> {
 
     fs::create_dir_all(&data_dir).context("Creating data directory")?;
 
-    log(format!("Downloading PostgreSQL 16 binaries (~350 MB) from enterprisedb.com…"));
+    log("Downloading PostgreSQL 16 binaries (~350 MB) from enterprisedb.com…".to_string());
 
     // Stream download with progress every 10 %
     let mut response = reqwest::blocking::Client::builder()

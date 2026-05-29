@@ -223,7 +223,7 @@ fn load_icon() -> Option<egui::IconData> {
         let entry = dir
             .entries()
             .iter()
-            .max_by_key(|e| u32::from(e.width()) * u32::from(e.height()))?;
+            .max_by_key(|e| e.width() * e.height())?;
         let img = entry.decode().ok()?;
         return Some(egui::IconData {
             rgba: img.rgba_data().to_vec(),

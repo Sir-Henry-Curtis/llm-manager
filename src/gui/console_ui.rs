@@ -143,7 +143,7 @@ impl LLMManagerApp {
         if self.console_scroll_to_bottom {
             self.console_scroll_to_bottom = false;
             let bottom_offset = (content_h - inner_h).max(0.0);
-            let mut state = scroll_out.state.clone();
+            let mut state = scroll_out.state;
             state.offset.y = bottom_offset;
             state.store(ctx, scroll_out.id);
             ctx.request_repaint();

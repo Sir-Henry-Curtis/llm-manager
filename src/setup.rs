@@ -329,7 +329,7 @@ where
         }
     }
 
-    prepare_database_after_setup(|msg| log(msg))?;
+    prepare_database_after_setup(log)?;
 
     Ok(())
 }
