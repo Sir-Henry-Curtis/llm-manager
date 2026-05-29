@@ -4,7 +4,7 @@
 
 Native egui desktop app that manages a local LiteLLM proxy backed by Ollama and other compatible backends. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, an embedded console that unifies setup output and proxy logs (level/keyword filter, stdin input bar, ring-buffered), an amber repair banner for incomplete installs, a Settings window (Components / Server / Advanced tabs) with one-click repair, app-level rolling file log via `tracing`+`tracing-appender`, cross-platform CPU bar via `sysinfo`, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), Ollama error banners for CUDA/OOM/version-mismatch events, a live admin UI health indicator with one-click open, **multi-backend routing** (llama.cpp, vLLM, LM Studio, OpenAI-compatible servers) with live health indicators and one-click LM Studio import, and pre-built binaries for Linux/macOS/Windows published via GitHub Actions on every tagged release. 88-test suite; CI on Linux, macOS, and Windows. GUI code split into a clean 9-file module tree (`src/gui/*.rs`).
 
-**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0), M7 (v0.8.0), M8 (v0.9.0), M9 (v0.10.0).
+**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0), M7 (v0.8.0), M8 (v0.9.0), M9 (v0.10.0), M10 (v0.11.0), M11 (v0.12.0).
 
 ---
 
@@ -656,8 +656,8 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | 7 — Application Shell & Embedded Console | v0.8.0 | Embedded console, stdin input bar, menu bar, Settings window, component management | ✅ |
 | 8 — GUI Module Split + Multi-Backend Support | v0.9.0 | Module split + llama.cpp, vLLM, LM Studio, OpenAI-compat | ✅ |
 | 9 — Split GGUF Download and llama.cpp Backend | v0.10.0 | Multi-shard HF download, shard grouping, manifest resume | ✅ |
-| 10 — MCP Server Management | v0.11.0 | Health checks, auto-discover | todo |
-| 11 — Model Routing and VRAM Policies | v0.12.0 | Routing rules, eviction, index | todo |
+| 10 — MCP Server Management | v0.11.0 | Health badges, auto-discover, poll-cycle checks | ✅ |
+| 11 — Model Routing and VRAM Policies | v0.12.0 | API-based browsing, index cache, VRAM eviction, aliases | ✅ |
 | 12 — llama-server Install and Process Lifecycle | v0.13.0 | One-click install, auto-start/stop with proxy | todo |
 | 13 — OS Integration | v0.14.0 | Tray, autostart, Wayland | todo |
 | 14 — Auto-Update and Release Gates | v0.15.0 | Self-update, CI pipeline | todo |
