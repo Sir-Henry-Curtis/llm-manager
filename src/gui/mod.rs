@@ -17,7 +17,8 @@ mod setup_ui;
 // can call them as plain functions without a module prefix.
 use background::{
     start_app_log_forwarder, start_hf_popular_fetch, start_lmstudio_scan, start_log_tail,
-    start_model_tags_fetch, start_popular_fetch, start_startup_checks, start_status_polling,
+    start_mcp_discovery, start_model_tags_fetch, start_popular_fetch, start_startup_checks,
+    start_status_polling,
 };
 
 // ---------------------------------------------------------------------------
@@ -193,6 +194,14 @@ pub struct GuiState {
     pub pending_remove: Option<String>,        // display_name → remove from config
     pub pending_remove_mcp: Option<String>,    // mcp server name → remove from config
     pub pending_split_download: Option<SplitPullRequest>, // split GGUF download request
+    // MCP server management
+    /// Copy of AppConfig.mcp_servers — kept in sync on every add/remove so
+    /// poll_once can read it without needing access to AppConfig.
+    pub mcp_configs: Vec<crate::config::McpServerConfig>,
+    /// Health status per server name, updated every poll cycle.
+    pub mcp_health: std::collections::HashMap<String, crate::mcp::McpHealthStatus>,
+    /// Servers discovered on disk but not yet registered in the config.
+    pub discovered_mcp: Vec<crate::mcp::McpDiscovery>,
     // HuggingFace Hub
     pub hf_search_query: String,
     pub hf_search_trigger: bool,
@@ -264,6 +273,7 @@ impl GuiState {
             models,
             proxy_host: cfg.server.host.clone(),
             proxy_port: cfg.server.port,
+            mcp_configs: cfg.mcp_servers.clone(),
             gpu_info: None,
             ollama_loaded: Vec::new(),
             cpu_usage: 0.0,
@@ -284,6 +294,8 @@ impl GuiState {
             pending_remove: None,
             pending_remove_mcp: None,
             pending_split_download: None,
+            mcp_health: std::collections::HashMap::new(),
+            discovered_mcp: Vec::new(),
             hf_search_query: String::new(),
             hf_search_trigger: false,
             hf_search_results: Vec::new(),
@@ -359,6 +371,7 @@ pub struct LLMManagerApp {
     pub(super) add_backend_key: String,
     pub(super) add_backend_error: Option<String>,
     lmstudio_scan_started: bool,
+    mcp_discover_started: bool,
 }
 
 impl LLMManagerApp {
@@ -416,6 +429,7 @@ impl LLMManagerApp {
             add_backend_key: String::new(),
             add_backend_error: None,
             lmstudio_scan_started: false,
+            mcp_discover_started: false,
         }
     }
 }
@@ -453,6 +467,10 @@ impl eframe::App for LLMManagerApp {
         if !self.lmstudio_scan_started {
             self.lmstudio_scan_started = true;
             start_lmstudio_scan(Arc::clone(&self.state), ctx.clone());
+        }
+        if !self.mcp_discover_started {
+            self.mcp_discover_started = true;
+            start_mcp_discovery(Arc::clone(&self.state), ctx.clone());
         }
 
         ctx.request_repaint_after(Duration::from_secs(3));

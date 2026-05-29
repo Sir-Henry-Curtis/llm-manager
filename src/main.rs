@@ -13,6 +13,7 @@ mod database;
 mod gpu;
 mod gui;
 mod health;
+mod mcp;
 mod ollama;
 mod process;
 mod setup;

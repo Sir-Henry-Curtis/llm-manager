@@ -732,6 +732,29 @@ pub(super) fn start_log_tail(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
 }
 
 // ---------------------------------------------------------------------------
+// MCP auto-discovery
+// ---------------------------------------------------------------------------
+
+/// Scan platform-standard MCP directories once at startup and populate
+/// `GuiState.discovered_mcp` with any servers not yet in the config.
+pub(crate) fn start_mcp_discovery(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let configured_names: Vec<String> = state
+            .lock()
+            .unwrap()
+            .mcp_configs
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        let found = crate::mcp::discover_mcp_servers(&configured_names);
+        if !found.is_empty() {
+            state.lock().unwrap().discovered_mcp = found;
+            ctx.request_repaint();
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Background status polling
 // ---------------------------------------------------------------------------
 
@@ -853,6 +876,20 @@ fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context, sys: &mut sysinf
         }
     }
     drop(s);
+
+    // ── MCP server health checks ──────────────────────────────────────────
+    // Read configs under the lock, then check each server outside the lock.
+    let mcp_servers: Vec<(String, Option<String>, Option<String>)> = {
+        let s = state.lock().unwrap();
+        s.mcp_configs
+            .iter()
+            .map(|m| (m.name.clone(), m.url.clone(), m.command.clone()))
+            .collect()
+    };
+    for (name, url, command) in mcp_servers {
+        let status = crate::mcp::check_mcp_health(url.as_deref(), command.as_deref());
+        state.lock().unwrap().mcp_health.insert(name, status);
+    }
 
     // ── Non-Ollama backend health checks ──────────────────────────────────
     // Each unique non-Ollama base URL is pinged synchronously (3 s timeout).
