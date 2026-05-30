@@ -180,8 +180,7 @@ pub(crate) fn fetch_hf_files_parallel(
                 .unwrap_or_default()
         };
         thread::spawn(move || {
-            let info = ollama::list_hf_repo_files(&model_id)
-                .unwrap_or_default();
+            let info = ollama::list_hf_repo_files(&model_id).unwrap_or_default();
             let mut s = state2.lock().unwrap();
             let list = if popular {
                 &mut s.hf_popular
@@ -262,9 +261,7 @@ pub(crate) fn start_pull_thread(state: Arc<Mutex<GuiState>>, ctx: egui::Context,
             };
             if let (Some(gpu), Some(required_gb)) = (
                 &gpu_info,
-                ollama::estimate_vram_gb(
-                    req.ollama_tag.split(':').nth(1).unwrap_or("latest"),
-                ),
+                ollama::estimate_vram_gb(req.ollama_tag.split(':').nth(1).unwrap_or("latest")),
             ) {
                 let required_mb = (required_gb * 1024.0) as u64;
                 if required_mb > gpu.free_mb && !loaded.is_empty() {
@@ -370,14 +367,21 @@ pub(crate) fn start_split_pull_thread(
                 model_id: req.model_id.clone(),
                 quant: req.group.quant.clone(),
                 total_bytes,
-                parts: req.group.parts.iter().map(|f| ollama::ManifestPart {
-                    rfilename: f.rfilename.clone(),
-                    size_bytes: f.size_bytes,
-                    done: false,
-                }).collect(),
+                parts: req
+                    .group
+                    .parts
+                    .iter()
+                    .map(|f| ollama::ManifestPart {
+                        rfilename: f.rfilename.clone(),
+                        size_bytes: f.size_bytes,
+                        done: false,
+                    })
+                    .collect(),
             });
 
-        let mut base_received: u64 = manifest.parts.iter()
+        let mut base_received: u64 = manifest
+            .parts
+            .iter()
             .filter(|p| p.done)
             .map(|p| p.size_bytes)
             .sum();
@@ -549,7 +553,8 @@ pub(crate) fn start_startup_checks(
 
         {
             let mut s = state.lock().unwrap();
-            s.console.push_line("── Setting up PostgreSQL ──".to_string());
+            s.console
+                .push_line("── Setting up PostgreSQL ──".to_string());
             s.pg_setup = PgSetupState::Working("Checking PostgreSQL…".into());
         }
         ctx.request_repaint();
@@ -611,15 +616,21 @@ fn resume_incomplete_split_downloads(
             let target_dir = quant_entry.path();
             let model_name = {
                 let s = state.lock().unwrap();
-                s.models.iter().find(|m| {
-                    m.backend == crate::config::BackendType::LlamaCpp
-                        && cfg.models.iter().any(|c| {
-                            c.name == m.name
-                                && c.model_path.as_ref().map(|p| {
-                                    p.parent().map(|pp| pp == target_dir).unwrap_or(false)
-                                }).unwrap_or(false)
-                        })
-                }).map(|m| m.name.clone())
+                s.models
+                    .iter()
+                    .find(|m| {
+                        m.backend == crate::config::BackendType::LlamaCpp
+                            && cfg.models.iter().any(|c| {
+                                c.name == m.name
+                                    && c.model_path
+                                        .as_ref()
+                                        .map(|p| {
+                                            p.parent().map(|pp| pp == target_dir).unwrap_or(false)
+                                        })
+                                        .unwrap_or(false)
+                            })
+                    })
+                    .map(|m| m.name.clone())
             };
             let Some(model_name) = model_name else {
                 continue;
@@ -627,10 +638,14 @@ fn resume_incomplete_split_downloads(
             // Reconstruct the pull request from the manifest.
             let group = ollama::HfFileSplit {
                 quant: manifest.quant.clone(),
-                parts: manifest.parts.iter().map(|p| ollama::HfFile {
-                    rfilename: p.rfilename.clone(),
-                    size_bytes: p.size_bytes,
-                }).collect(),
+                parts: manifest
+                    .parts
+                    .iter()
+                    .map(|p| ollama::HfFile {
+                        rfilename: p.rfilename.clone(),
+                        size_bytes: p.size_bytes,
+                    })
+                    .collect(),
                 total_bytes: manifest.total_bytes,
                 shard_count: manifest.parts.len() as u32,
             };
@@ -642,13 +657,7 @@ fn resume_incomplete_split_downloads(
                 "  ↻ Resuming split download: {} ({})",
                 model_name, manifest.quant
             ));
-            start_split_pull_thread(
-                Arc::clone(&state),
-                ctx.clone(),
-                model_name,
-                req,
-                target_dir,
-            );
+            start_split_pull_thread(Arc::clone(&state), ctx.clone(), model_name, req, target_dir);
         }
     }
 }

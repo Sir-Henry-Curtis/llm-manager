@@ -458,11 +458,7 @@ impl eframe::App for LLMManagerApp {
         }
         if !self.startup_checks_started {
             self.startup_checks_started = true;
-            start_startup_checks(
-                Arc::clone(&self.state),
-                ctx.clone(),
-                self.config.clone(),
-            );
+            start_startup_checks(Arc::clone(&self.state), ctx.clone(), self.config.clone());
         }
         if !self.lmstudio_scan_started {
             self.lmstudio_scan_started = true;
@@ -574,7 +570,9 @@ impl eframe::App for LLMManagerApp {
         // handle.  This sidesteps egui's internal TopBottomPanel resize state
         // (stored in data_temp) which was being reset on every central-panel
         // content change, causing the console to snap back to 200 px.
-        let screen_h = ctx.input(|i| i.viewport().inner_rect).map_or(600.0, |r| r.height());
+        let screen_h = ctx
+            .input(|i| i.viewport().inner_rect)
+            .map_or(600.0, |r| r.height());
         let clamped_h = self.console_panel_height.clamp(120.0, screen_h * 0.75);
         self.console_panel_height = clamped_h;
 
@@ -592,9 +590,8 @@ impl eframe::App for LLMManagerApp {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeRow);
                 }
                 if drag.dragged() {
-                    self.console_panel_height =
-                        (self.console_panel_height - drag.drag_delta().y)
-                            .clamp(120.0, screen_h * 0.75);
+                    self.console_panel_height = (self.console_panel_height - drag.drag_delta().y)
+                        .clamp(120.0, screen_h * 0.75);
                     ctx.request_repaint();
                 }
                 // Draw a faint line so the drag zone is discoverable
@@ -621,22 +618,15 @@ impl eframe::App for LLMManagerApp {
                 // Use `interact` (not `allocate_rect`) so the cursor is not
                 // advanced and the scroll area still gets all available space.
                 let panel_rect = ui.min_rect();
-                let handle_rect = egui::Rect::from_min_size(
-                    panel_rect.min,
-                    egui::vec2(6.0, panel_rect.height()),
-                );
-                let drag = ui.interact(
-                    handle_rect,
-                    ui.id().with("resize"),
-                    egui::Sense::drag(),
-                );
+                let handle_rect =
+                    egui::Rect::from_min_size(panel_rect.min, egui::vec2(6.0, panel_rect.height()));
+                let drag = ui.interact(handle_rect, ui.id().with("resize"), egui::Sense::drag());
                 if drag.hovered() || drag.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
                 }
                 if drag.dragged() {
-                    self.models_panel_width =
-                        (self.models_panel_width - drag.drag_delta().x)
-                            .clamp(260.0, screen_h * 1.5);
+                    self.models_panel_width = (self.models_panel_width - drag.drag_delta().x)
+                        .clamp(260.0, screen_h * 1.5);
                     ctx.request_repaint();
                 }
                 ui.painter().vline(

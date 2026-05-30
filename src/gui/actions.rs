@@ -72,7 +72,8 @@ impl LLMManagerApp {
         {
             let mut s = state.lock().unwrap();
             s.litellm_starting = true;
-            s.console.push_line("── Opening LiteLLM Admin UI ──".to_string());
+            s.console
+                .push_line("── Opening LiteLLM Admin UI ──".to_string());
         }
         ctx.request_repaint();
 
@@ -84,9 +85,17 @@ impl LLMManagerApp {
             // process::start handles ensure_database_ready internally.
             let running = state.lock().unwrap().litellm_pid_alive;
             if !running {
-                state.lock().unwrap().console.push_line("Starting LiteLLM…".to_string());
+                state
+                    .lock()
+                    .unwrap()
+                    .console
+                    .push_line("Starting LiteLLM…".to_string());
                 if let Err(e) = process::start(&cfg, false) {
-                    state.lock().unwrap().console.push_line(format!("✗ Start failed: {e}"));
+                    state
+                        .lock()
+                        .unwrap()
+                        .console
+                        .push_line(format!("✗ Start failed: {e}"));
                     state.lock().unwrap().litellm_starting = false;
                     ctx.request_repaint();
                     return;
@@ -102,7 +111,11 @@ impl LLMManagerApp {
             }
 
             if let Err(e) = open::that(&ui_url) {
-                state.lock().unwrap().console.push_line(format!("✗ Could not open admin UI: {e}"));
+                state
+                    .lock()
+                    .unwrap()
+                    .console
+                    .push_line(format!("✗ Could not open admin UI: {e}"));
             }
 
             state.lock().unwrap().litellm_starting = false;
@@ -506,14 +519,15 @@ impl LLMManagerApp {
             // Save URL to config, then restart LiteLLM if it was running.
             if let Some(url) = url {
                 let cfg_path = crate::config::config_path();
-                let mut cfg =
-                    crate::config::AppConfig::load(&cfg_path).unwrap_or(cfg_fallback);
+                let mut cfg = crate::config::AppConfig::load(&cfg_path).unwrap_or(cfg_fallback);
                 cfg.server.database_url = Some(url.clone());
                 match cfg.save(&cfg_path) {
                     Err(e) => {
-                        state.lock().unwrap().console.push_line(
-                            format!("✗ Could not save config: {e}"),
-                        );
+                        state
+                            .lock()
+                            .unwrap()
+                            .console
+                            .push_line(format!("✗ Could not save config: {e}"));
                         state.lock().unwrap().pg_setup = PgSetupState::Failed(e.to_string());
                     }
                     Ok(()) => {
@@ -525,15 +539,19 @@ impl LLMManagerApp {
 
                         let running = state.lock().unwrap().litellm_pid_alive;
                         if running {
-                            state.lock().unwrap().console.push_line(
-                                "Restarting LiteLLM with new database URL…".into(),
-                            );
+                            state
+                                .lock()
+                                .unwrap()
+                                .console
+                                .push_line("Restarting LiteLLM with new database URL…".into());
                             ctx.request_repaint();
                             if let Ok(fresh) = crate::config::AppConfig::load(&cfg_path) {
                                 if let Err(e) = process::restart(&fresh) {
-                                    state.lock().unwrap().console.push_line(
-                                        format!("✗ Restart failed: {e}"),
-                                    );
+                                    state
+                                        .lock()
+                                        .unwrap()
+                                        .console
+                                        .push_line(format!("✗ Restart failed: {e}"));
                                 }
                             }
                         }
@@ -547,13 +565,17 @@ impl LLMManagerApp {
 
     pub(super) fn do_download_postgres(&self, ctx: egui::Context) {
         let url = database::postgresql_download_url();
-        self.state.lock().unwrap().console.push_line(
-            format!("Opening PostgreSQL download page: {url}"),
-        );
+        self.state
+            .lock()
+            .unwrap()
+            .console
+            .push_line(format!("Opening PostgreSQL download page: {url}"));
         if let Err(e) = open::that(url) {
-            self.state.lock().unwrap().console.push_line(
-                format!("Could not open PostgreSQL download page: {e}"),
-            );
+            self.state
+                .lock()
+                .unwrap()
+                .console
+                .push_line(format!("Could not open PostgreSQL download page: {e}"));
         }
         ctx.request_repaint();
     }
@@ -580,11 +602,7 @@ impl LLMManagerApp {
     /// Add a llama.cpp ModelConfig entry and start downloading all shards.
     /// The model card appears immediately in the Configured panel with a
     /// Pulling progress bar; on completion the status flips to Available.
-    pub(super) fn do_start_split_download(
-        &mut self,
-        ctx: egui::Context,
-        req: SplitPullRequest,
-    ) {
+    pub(super) fn do_start_split_download(&mut self, ctx: egui::Context, req: SplitPullRequest) {
         // Deduplicate display name
         let short = ollama::hf_short_name(&req.model_id);
         let display_name = if !self.config.models.iter().any(|m| m.name == short) {
@@ -593,8 +611,7 @@ impl LLMManagerApp {
             format!("{}-{}", short, req.group.quant)
         };
 
-        let target_dir =
-            ollama::split_download_dir(&data_dir(), &req.model_id, &req.group.quant);
+        let target_dir = ollama::split_download_dir(&data_dir(), &req.model_id, &req.group.quant);
         let first_shard_path = req
             .group
             .parts
@@ -641,12 +658,6 @@ impl LLMManagerApp {
             });
         }
 
-        start_split_pull_thread(
-            Arc::clone(&self.state),
-            ctx,
-            display_name,
-            req,
-            target_dir,
-        );
+        start_split_pull_thread(Arc::clone(&self.state), ctx, display_name, req, target_dir);
     }
 }

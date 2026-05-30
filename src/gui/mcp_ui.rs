@@ -290,7 +290,11 @@ impl LLMManagerApp {
     pub(super) fn do_remove_mcp_server(&mut self, name: String) {
         self.config.mcp_servers.retain(|s| s.name != name);
         let _ = self.config.save(&config_path());
-        self.state.lock().unwrap().mcp_configs.retain(|s| s.name != name);
+        self.state
+            .lock()
+            .unwrap()
+            .mcp_configs
+            .retain(|s| s.name != name);
     }
 
     pub(super) fn do_remove_model(&mut self, name: String) {

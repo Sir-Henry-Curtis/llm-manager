@@ -50,7 +50,11 @@ pub fn embedded_pg_data_dir() -> PathBuf {
 }
 
 fn embedded_pg_bin(name: &str) -> PathBuf {
-    let bin = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let bin = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
     embedded_pg_dir().join("bin").join(bin)
 }
 
@@ -149,14 +153,17 @@ fn start_embedded_pg(log: &dyn Fn(String)) -> Result<()> {
 
     let mut cmd = Command::new(&pg_ctl);
     cmd.args([
-            "start",
-            "-D", data_dir.to_str().unwrap(),
-            "-l", pg_log.to_str().unwrap(),
-            "-o", &format!("-p {PG_PORT}"),
-            "-w",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        "start",
+        "-D",
+        data_dir.to_str().unwrap(),
+        "-l",
+        pg_log.to_str().unwrap(),
+        "-o",
+        &format!("-p {PG_PORT}"),
+        "-w",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
     no_window(&mut cmd);
     let status = cmd.status().context("Running pg_ctl start")?;
 
@@ -223,7 +230,10 @@ fn download_and_extract_pg(log: &dyn Fn(String)) -> Result<()> {
         }
     }
     drop(file);
-    log(format!("Download complete ({:.0} MB). Extracting…", downloaded as f64 / 1_048_576.0));
+    log(format!(
+        "Download complete ({:.0} MB). Extracting…",
+        downloaded as f64 / 1_048_576.0
+    ));
 
     // Extract ZIP to data_dir (the ZIP contains a top-level `pgsql/` directory)
     let zip_file = fs::File::open(&zip_path).context("Opening ZIP")?;
@@ -268,7 +278,10 @@ fn init_pg_cluster(log: &dyn Fn(String)) -> Result<()> {
     let data_dir = embedded_pg_data_dir();
     let initdb = embedded_pg_bin("initdb");
 
-    log(format!("Initializing PostgreSQL cluster at {}…", data_dir.display()));
+    log(format!(
+        "Initializing PostgreSQL cluster at {}…",
+        data_dir.display()
+    ));
 
     // Write a temporary superuser password file (required by --pwfile flag)
     let pw_file = crate::config::data_dir().join(".pg_pw.tmp");
@@ -276,15 +289,19 @@ fn init_pg_cluster(log: &dyn Fn(String)) -> Result<()> {
 
     let mut cmd = Command::new(&initdb);
     cmd.args([
-            "-D", data_dir.to_str().unwrap(),
-            "-U", PG_SUPER,
-            "-E", "UTF8",
-            "--no-locale",
-            "--auth=trust",
-            "--pwfile", pw_file.to_str().unwrap(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        "-D",
+        data_dir.to_str().unwrap(),
+        "-U",
+        PG_SUPER,
+        "-E",
+        "UTF8",
+        "--no-locale",
+        "--auth=trust",
+        "--pwfile",
+        pw_file.to_str().unwrap(),
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
     no_window(&mut cmd);
     let status = cmd.status().context("Running initdb")?;
 
@@ -309,16 +326,37 @@ fn create_litellm_db(log: &dyn Fn(String)) -> Result<()> {
         format!("CREATE DATABASE {PG_DB} OWNER {PG_USER};"),
     ] {
         let mut cmd = Command::new(&psql);
-        cmd.args(["-h", "127.0.0.1", "-p", &PG_PORT.to_string(), "-U", PG_SUPER, "-c", &sql])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.args([
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &PG_PORT.to_string(),
+            "-U",
+            PG_SUPER,
+            "-c",
+            &sql,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
         no_window(&mut cmd);
         let _ = cmd.status();
     }
 
     // Verify the application user can connect
     let mut verify = Command::new(&psql);
-    verify.args(["-h", "127.0.0.1", "-p", &PG_PORT.to_string(), "-U", PG_USER, "-d", PG_DB, "-c", "SELECT 1;"])
+    verify
+        .args([
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &PG_PORT.to_string(),
+            "-U",
+            PG_USER,
+            "-d",
+            PG_DB,
+            "-c",
+            "SELECT 1;",
+        ])
         .env("PGPASSWORD", PG_PASS)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -382,4 +420,3 @@ fn windows_postgres_bin_exists() -> bool {
             .any(|entry| entry.path().join("bin").join("psql.exe").exists())
     })
 }
-

@@ -65,8 +65,7 @@ fn command_exists(cmd: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| {
             std::env::split_paths(&paths).any(|dir| {
-                dir.join(cmd).exists()
-                    || (cfg!(windows) && dir.join(format!("{cmd}.exe")).exists())
+                dir.join(cmd).exists() || (cfg!(windows) && dir.join(format!("{cmd}.exe")).exists())
             })
         })
         .unwrap_or(false)
@@ -88,9 +87,7 @@ pub struct McpDiscovery {
 
 /// Scan platform-standard directories for MCP manifest files and return
 /// any servers not already registered.
-pub fn discover_mcp_servers(
-    already_configured: &[String],
-) -> Vec<McpDiscovery> {
+pub fn discover_mcp_servers(already_configured: &[String]) -> Vec<McpDiscovery> {
     let mut result = Vec::new();
     for dir in search_dirs() {
         scan_dir(&dir, already_configured, &mut result);
@@ -142,7 +139,10 @@ pub(crate) fn parse_manifest(path: &Path) -> Option<McpDiscovery> {
         .to_string();
 
     // Simple format: top-level "command" / "url" / "args"
-    let mut command = v.get("command").and_then(|c| c.as_str()).map(str::to_string);
+    let mut command = v
+        .get("command")
+        .and_then(|c| c.as_str())
+        .map(str::to_string);
     let mut args: Vec<String> = v
         .get("args")
         .and_then(|a| a.as_array())
@@ -170,7 +170,10 @@ pub(crate) fn parse_manifest(path: &Path) -> Option<McpDiscovery> {
                         .collect()
                 })
                 .unwrap_or_default();
-            url = start.get("url").and_then(|u| u.as_str()).map(str::to_string);
+            url = start
+                .get("url")
+                .and_then(|u| u.as_str())
+                .map(str::to_string);
         }
     }
 
@@ -178,7 +181,13 @@ pub(crate) fn parse_manifest(path: &Path) -> Option<McpDiscovery> {
         return None; // neither transport present — not a valid MCP manifest
     }
 
-    Some(McpDiscovery { name, description, command, args, url })
+    Some(McpDiscovery {
+        name,
+        description,
+        command,
+        args,
+        url,
+    })
 }
 
 // ---------------------------------------------------------------------------

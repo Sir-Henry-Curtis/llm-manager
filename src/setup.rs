@@ -644,13 +644,13 @@ fn install_litellm(uv: &Path) -> Result<()> {
 
     let mut cmd = Command::new(uv);
     cmd.args([
-            "pip",
-            "install",
-            "--python",
-            venv_python().to_str().unwrap(),
-            "litellm[proxy]",
-            "prisma",
-        ]);
+        "pip",
+        "install",
+        "--python",
+        venv_python().to_str().unwrap(),
+        "litellm[proxy]",
+        "prisma",
+    ]);
     no_window(&mut cmd);
     let status = cmd
         .status()

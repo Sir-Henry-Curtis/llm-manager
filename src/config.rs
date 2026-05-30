@@ -680,7 +680,10 @@ mod tests {
         let yaml = generate_litellm_yaml(&cfg).unwrap();
         assert!(yaml.contains("model_name: qwen3"), "primary entry missing");
         assert!(yaml.contains("model_name: gpt-4"), "alias gpt-4 missing");
-        assert!(yaml.contains("model_name: claude-3"), "alias claude-3 missing");
+        assert!(
+            yaml.contains("model_name: claude-3"),
+            "alias claude-3 missing"
+        );
         // All three entries should point to the same model string.
         assert_eq!(yaml.matches("ollama/qwen3:30b").count(), 3);
     }

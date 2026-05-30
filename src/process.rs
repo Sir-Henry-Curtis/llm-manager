@@ -139,7 +139,11 @@ pub fn start(cfg: &AppConfig, follow_logs: bool) -> Result<()> {
     if !follow_logs {
         // When a database is configured, LiteLLM takes longer to start because
         // the Prisma client connects to PostgreSQL during startup.
-        let startup_wait = if effective_db_url(&cfg.server).is_some() { 5 } else { 2 };
+        let startup_wait = if effective_db_url(&cfg.server).is_some() {
+            5
+        } else {
+            2
+        };
         std::thread::sleep(std::time::Duration::from_secs(startup_wait));
         let base_url = format!("http://{}:{}", cfg.server.host, cfg.server.port);
         match health::check_once(&base_url) {
@@ -219,10 +223,7 @@ pub fn ensure_database_ready(cfg: &mut AppConfig) -> Result<()> {
     // Apply Prisma schema (idempotent — no-op when already up to date).
     if let Some(db_url) = effective_db_url(&cfg.server) {
         if let Err(e) = run_prisma_db_push_checked(&db_url) {
-            app_log::push(format!(
-                "{} DATABASE_URL is not usable: {e}",
-                "!".yellow()
-            ));
+            app_log::push(format!("{} DATABASE_URL is not usable: {e}", "!".yellow()));
             return Err(e).context(
                 "PostgreSQL connection failed. Check that the server is running, \
                  credentials are correct, and the database exists.",
@@ -487,7 +488,10 @@ fn run_prisma_db_push_checked(db_url: &str) -> Result<()> {
             let stderr = String::from_utf8_lossy(&o.stderr);
             let combined = format!("{stdout}\n{stderr}").to_lowercase();
             if combined.contains("already in sync") || combined.contains("up to date") {
-                app_log::push(format!("{} Database schema already up to date.", "✓".green()));
+                app_log::push(format!(
+                    "{} Database schema already up to date.",
+                    "✓".green()
+                ));
             } else {
                 app_log::push(format!("{} Database schema updated.", "✓".green()));
             }
@@ -515,7 +519,9 @@ pub(crate) fn run_prisma_generate() {
         return;
     }
 
-    let Some(schema_dir) = schema.parent() else { return };
+    let Some(schema_dir) = schema.parent() else {
+        return;
+    };
     let path_env = prepend_venv_to_path();
 
     let mut cmd = Command::new(&prisma_bin);

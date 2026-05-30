@@ -37,9 +37,9 @@ pub fn detect() -> Option<GpuInfo> {
 fn nvidia() -> Option<GpuInfo> {
     let mut cmd = Command::new("nvidia-smi");
     cmd.args([
-            "--query-gpu=name,memory.free,memory.total",
-            "--format=csv,noheader,nounits",
-        ]);
+        "--query-gpu=name,memory.free,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
     no_window(&mut cmd);
     let out = cmd.output().ok()?;
 

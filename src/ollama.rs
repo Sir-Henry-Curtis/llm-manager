@@ -87,7 +87,10 @@ fn search_registry_at(base: &str, query: &str) -> Result<Vec<RegistryModel>> {
             if family.is_empty() || !seen.insert(family.clone()) {
                 return None;
             }
-            Some(RegistryModel { name: family, description })
+            Some(RegistryModel {
+                name: family,
+                description,
+            })
         })
         .collect();
 
@@ -211,7 +214,10 @@ fn filter_popular_results(json: serde_json::Value, gpu_total_mb: u64) -> Vec<Reg
             .unwrap_or("")
             .to_string();
         if fits && seen.insert(family.clone()) {
-            results.push(RegistryModel { name: family, description });
+            results.push(RegistryModel {
+                name: family,
+                description,
+            });
         }
     }
 
@@ -445,7 +451,6 @@ pub fn unload_model(base: &str, model: &str) -> Result<()> {
         .send()?;
     Ok(())
 }
-
 
 /// Fetch the short description for a model from its ollama.com library page.
 /// Returns `None` if the page is unreachable or has no description meta tag.
@@ -691,7 +696,10 @@ fn list_hf_repo_files_at(hf_base: &str, model_id: &str) -> Result<HfRepoInfo> {
             continue;
         }
         let size = s.get("size").and_then(|sz| sz.as_u64()).unwrap_or(0);
-        let file = HfFile { rfilename: name.to_string(), size_bytes: size };
+        let file = HfFile {
+            rfilename: name.to_string(),
+            size_bytes: size,
+        };
         if is_split_gguf(name) {
             shards.push(file);
         } else {
@@ -702,7 +710,11 @@ fn list_hf_repo_files_at(hf_base: &str, model_id: &str) -> Result<HfRepoInfo> {
     singles.sort_by_key(|f| f.size_bytes);
     let split_groups = group_split_shards(shards);
 
-    Ok(HfRepoInfo { files: singles, split_groups, description })
+    Ok(HfRepoInfo {
+        files: singles,
+        split_groups,
+        description,
+    })
 }
 
 /// Extract the 1-based shard index from a split GGUF filename.
@@ -712,7 +724,9 @@ fn shard_index(name: &str) -> u32 {
     stem.rfind("-of-")
         .and_then(|of_pos| {
             let before = &stem[..of_pos];
-            before.rfind('-').and_then(|dash| before[dash + 1..].parse().ok())
+            before
+                .rfind('-')
+                .and_then(|dash| before[dash + 1..].parse().ok())
         })
         .unwrap_or(0)
 }
@@ -731,7 +745,12 @@ fn group_split_shards(shards: Vec<HfFile>) -> Vec<HfFileSplit> {
             parts.sort_by_key(|f| shard_index(&f.rfilename));
             let total_bytes = parts.iter().map(|f| f.size_bytes).sum();
             let shard_count = parts.len() as u32;
-            HfFileSplit { quant, parts, total_bytes, shard_count }
+            HfFileSplit {
+                quant,
+                parts,
+                total_bytes,
+                shard_count,
+            }
         })
         .collect();
     groups.sort_by_key(|g| g.total_bytes);
@@ -1155,7 +1174,10 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].model_id, "bartowski/Llama-3-GGUF");
         assert_eq!(models[0].downloads, 500_000);
-        assert_eq!(models[0].description.as_deref(), Some("Llama 3 GGUF quants"));
+        assert_eq!(
+            models[0].description.as_deref(),
+            Some("Llama 3 GGUF quants")
+        );
         assert!(models[1].description.is_none());
     }
 
@@ -1200,7 +1222,8 @@ mod tests {
             .mock("GET", mockito::Matcher::Any)
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{
+            .with_body(
+                r#"{
                 "description": "Large model repo",
                 "siblings": [
                     {"rfilename": "model-Q4_K_M.gguf", "size": 4000000000},
@@ -1209,7 +1232,8 @@ mod tests {
                     {"rfilename": "model-Q5_K_S-00003-of-00003.gguf", "size": 5000000000},
                     {"rfilename": "README.md", "size": 1000}
                 ]
-            }"#)
+            }"#,
+            )
             .create();
 
         let info = list_hf_repo_files_at(&server.url(), "test/big-repo").unwrap();
