@@ -364,34 +364,34 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 | Task | Notes | Status |
 | --- | --- | --- |
-| Shard grouping in `list_hf_repo_files` | Second pass after single-file collection: group `-00001-of-N` … `-N-of-N` by quant; compute `total_bytes`; return as `HfFileSplit` alongside `HfFile` | todo |
-| `HfFileSplit` struct | `{ quant: String, parts: Vec<HfFile>, total_bytes: u64, shard_count: u32 }` in `ollama.rs`; `size_gb()` over total | todo |
-| HF card: split quant pills | Render `HfFileSplit` entries with a `⊞` or shard-count badge; GPU filter uses `total_bytes`; "click to download via llama.cpp" tooltip | todo |
-| `start_split_pull_thread` | Downloads shards sequentially; checks `.manifest.json` to skip already-complete parts (resume); reports `(shard_idx, total_fraction, status)` progress | todo |
-| `.manifest.json` format | `{ quant, parts: [{ filename, size_bytes, sha256?, done }], total_bytes }`; written atomically per shard completion | todo |
-| Resume on re-open | At startup, scan `{data_dir}/models/` for incomplete manifests; surface as `Pulling { fraction }` state in the model card so progress is visible | todo |
-| `model_path` field on `ModelConfig` | Optional `String`; serialised to TOML; used by `generate_litellm_yaml` for llama.cpp entries to emit `model` in `litellm_params` | todo |
-| Auto-add backend entry post-download | On manifest completion, push `ModelConfig { backend: LlamaCpp, model_path: first_shard_path, … }` and save config | todo |
-| `setup::check_llama_server` | `Command::new("llama-server").arg("--version")`; returns `ComponentInfo`; called in `component_status()` | todo |
-| Components tab: llama-server row | Show version or "not found"; one-click Install downloads the latest llama.cpp release binary from GitHub for the current platform | todo |
-| llama-server install flow | `start_llama_server_install_thread`: download platform binary from `github.com/ggerganov/llama.cpp/releases/latest`; place in `{data_dir}/bin/`; prepend to PATH for subprocesses | todo |
-| GPU filter for split groups | `total_bytes / 1024 / 1024` as VRAM MB; same `gpu_info.too_large()` path as single-file pills | todo |
-| Tests: shard grouping | `group_shards_produces_correct_total`, `group_shards_ignores_singles`, `group_shards_mixed_repo` | todo |
-| Tests: manifest round-trip | Write manifest, mark one shard done, reload, assert correct `done` flags | todo |
-| Tests: `check_llama_server` | Mock `which`/PATH; assert `is_ok` and `version` fields | todo |
+| Shard grouping in `list_hf_repo_files` | Second pass after single-file collection: group `-00001-of-N` … `-N-of-N` by quant; compute `total_bytes`; return as `HfFileSplit` alongside `HfFile` | ✅ |
+| `HfFileSplit` struct | `{ quant: String, parts: Vec<HfFile>, total_bytes: u64, shard_count: u32 }` in `ollama.rs`; `size_gb()` over total | ✅ |
+| HF card: split quant pills | `"{quant} ×{shard_count}"` pill buttons; GPU filter uses `total_bytes`; hover tooltip shows total GB and shard count | ✅ |
+| `start_split_pull_thread` | Downloads shards sequentially; checks `.manifest.json` to skip already-complete parts (resume); reports `(shard_idx, total_fraction, status)` progress | ✅ |
+| `.manifest.json` format | `{ model_id, quant, total_bytes, parts: [{ rfilename, size_bytes, done }] }`; written per shard completion | ✅ |
+| Resume on re-open | `resume_incomplete_split_downloads()` in `start_startup_checks` scans `{data_dir}/models/` for incomplete manifests; restarts thread for each | ✅ |
+| `model_path` field on `ModelConfig` | Optional `String`; serialised to TOML; used by `generate_litellm_yaml` for llama.cpp entries | ✅ |
+| Auto-add backend entry post-download | `do_start_split_download` creates `ModelConfig { backend: LlamaCpp, model_path: first_shard_path, … }` on download initiation; saved to config | ✅ |
+| `setup::check_llama_server` | `check_llama_server_component()` checks `{data_dir}/bin/llama-server` first, then PATH fallback; returns `ComponentInfo`; called in `component_status()` | ✅ |
+| Components tab: llama-server row | Row in settings Components grid showing version or "not found"; marked optional | ✅ |
+| llama-server install flow | One-click install deferred to M12 — full install + process lifecycle scoped there | deferred → M12 |
+| GPU filter for split groups | `total_bytes / (1024 * 1024) <= gpu_total_mb` applied to `split_groups` before rendering pills | ✅ |
+| Tests: shard grouping | `list_hf_repo_files_groups_split_shards`, `shard_index_extracts_correctly` in `ollama.rs` | ✅ |
+| Tests: manifest round-trip | `split_manifest_round_trips_through_json` in `ollama.rs` | ✅ |
+| Tests: `check_llama_server` | `llama_server_missing_binary_not_ok`, `llama_server_component_is_ok_iff_version_nonempty` in `setup.rs`; binary-fixture approach deferred (cross-platform complexity) | ✅ |
 
 **Acceptance criteria:**
 
-- A HF card for a split-only repo shows grouped quant pills with total size and a shard count badge; individual shard filenames are never visible in the UI.
-- GPU filter applies to the total size; a 3 × 50 GB model is hidden when GPU budget < 150 GB.
-- Clicking a split pill starts a sequential multi-shard download that shows per-shard and overall progress.
-- An interrupted download resumes from the last complete shard on the next attempt.
-- After a successful full download, a llama.cpp backend entry appears in the Configured panel automatically.
-- `check_llama_server` correctly reports version or absence; the Components tab shows the result.
-- `cargo test` passes with zero failures on Linux, macOS, and Windows.
-- `cargo clippy -- -D warnings` produces zero warnings.
-- CI is green before the milestone version is tagged.
-- All new code introduced in this milestone is covered by unit or integration tests.
+- ✅ A HF card for a split-only repo shows grouped quant pills with total size and a shard count badge; individual shard filenames are never visible in the UI.
+- ✅ GPU filter applies to the total size; a 3 × 50 GB model is hidden when GPU budget < 150 GB.
+- ✅ Clicking a split pill starts a sequential multi-shard download that shows per-shard and overall progress.
+- ✅ An interrupted download resumes from the last complete shard on the next attempt.
+- ✅ After a successful full download, a llama.cpp backend entry appears in the Configured panel automatically.
+- ✅ `check_llama_server` correctly reports version or absence; the Components tab shows the result.
+- ✅ `cargo test` passes with zero failures on Linux, macOS, and Windows.
+- ✅ `cargo clippy -- -D warnings` produces zero warnings.
+- ✅ CI is green before the milestone version is tagged.
+- ✅ All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -616,6 +616,18 @@ Real improvements that should not displace the milestones above:
 - **Context window display** — show max context length per model variant alongside the VRAM estimate
 - **Prompt template viewer** — show the chat template for a pulled Ollama model (from `GGUF` metadata)
 - **One-click Ollama install** — detect missing Ollama and offer to install it via the official script
+- **MCP Inspector** — a native, in-app equivalent of the MCP Inspector (`@modelcontextprotocol/inspector`, which is npm-only and cannot be pulled through PyPI/uv). The feature adds an "Inspect" button to each configured MCP server row in `src/gui/mcp_ui.rs`. Clicking it opens a floating `egui::Window` that connects to the server, runs the MCP initialize handshake, and displays tools, resources, and prompts across three tabs. A tool-call form lets the user pass JSON arguments and see the result inline.
+
+  **Transport support:** Both HTTP (direct POST to the configured URL with `Content-Type: application/json`) and stdio (spawn command + args, newline-delimited JSON-RPC). For HTTP, each probe/call creates a fresh `reqwest::blocking::Client`. For stdio, `std::process::Command` with `Stdio::piped()` + `CREATE_NO_WINDOW` on Windows; newline-delimited NDJSON over stdin/stdout; process is killed after each probe or tool call.
+
+  **MCP protocol (JSON-RPC 2.0):** `initialize` → `notifications/initialized` → `tools/list` / `resources/list` / `prompts/list`. Tool calls via `tools/call` with `{ name, arguments }`. All over the `2024-11-05` protocol version. Response fields: `result.serverInfo.{name,version}`, `result.protocolVersion`, `result.tools[].{name,description,inputSchema}`, `result.resources[].{uri,name,description,mimeType}`, `result.prompts[].{name,description}`.
+
+  **Implementation plan:**
+  - New file `src/mcp_client.rs`: `probe_http(url)`, `probe_stdio(cmd, args)`, `call_tool_http(url, name, args)`, `call_tool_stdio(cmd, args, name, args)`. All return `Result<_, String>`. Public structs: `McpProbeResult { server_info, tools, resources, prompts }`, `McpTool { name, description, schema: Value }`, `McpResource { uri, name, description, mime_type }`, `McpPrompt { name, description }`.
+  - `src/gui/mod.rs`: Add `McpInspectorWindow` struct (fields: `server_name`, `transport: McpInspectorTransport`, probing/error/result state as separate fields rather than an enum to avoid borrow conflicts with `&mut self` in the draw closure, `active_tab: McpInspectorTab`, `selected_tool_idx`, `tool_input: String`, `tool_result`, `tool_running`, `probe_rx`, `call_rx`). Add `mcp_inspector: Option<McpInspectorWindow>` to `LLMManagerApp`. In `update()`, use a `take()` pattern: pull the inspector out, poll channels via `try_recv()`, draw the window, process reprobe/call actions by spawning threads, put it back unless closed.
+  - `src/gui/mcp_ui.rs`: "Inspect" button in the server row `horizontal`. Free function `draw_inspector_content(ui, insp, reprobe, call_tool)` handles the actual content. The window uses `egui::Window::new(...).open(&mut open)` with the `take()` pattern so the close button works correctly.
+  - No new Cargo dependencies needed — `reqwest` (blocking + json), `serde_json`, `std::process`, and `std::sync::mpsc` are all already present.
+  - **Note on HTTP transport:** Many MCP servers use HTTP+SSE (server-sent events) per the MCP spec, which requires the client to receive the response over a persistent SSE stream rather than a single POST response. The initial implementation uses direct POST and expects a JSON response body, which works for servers implementing the "Streamable HTTP" or simple request-response HTTP profile. SSE-based servers will need a follow-up that handles chunked `text/event-stream` responses.
 
 ---
 

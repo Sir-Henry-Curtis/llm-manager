@@ -629,11 +629,6 @@ impl eframe::App for LLMManagerApp {
                         .clamp(260.0, screen_h * 1.5);
                     ctx.request_repaint();
                 }
-                ui.painter().vline(
-                    panel_rect.left() + 1.0,
-                    panel_rect.y_range(),
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
-                );
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])

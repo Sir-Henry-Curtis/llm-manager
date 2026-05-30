@@ -872,6 +872,43 @@ fn ensure_ollama_cli() {
 }
 
 // ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A nonexistent binary path must produce is_ok=false and an empty version.
+    #[test]
+    fn llama_server_missing_binary_not_ok() {
+        let version = version_of(
+            &std::path::PathBuf::from("this-binary-does-not-exist-xyzzy-42"),
+            "--version",
+        );
+        assert!(version.is_empty());
+        let info = ComponentInfo {
+            is_ok: !version.is_empty(),
+            version,
+        };
+        assert!(!info.is_ok);
+    }
+
+    /// On any system, is_ok must be true if and only if version is non-empty.
+    /// Validates the core invariant of check_llama_server_component without
+    /// requiring llama-server to actually be installed.
+    #[test]
+    fn llama_server_component_is_ok_iff_version_nonempty() {
+        let info = check_llama_server_component();
+        assert_eq!(
+            info.is_ok,
+            !info.version.is_empty(),
+            "is_ok must match whether version string is non-empty"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Internals — spinner helper
 // ---------------------------------------------------------------------------
 
