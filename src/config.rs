@@ -199,6 +199,11 @@ pub struct ModelConfig {
     /// so callers can reference the model by any of its names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Known Ollama size tags for this model family, e.g. `["8b", "30b"]`.
+    /// Each tag creates a concrete LiteLLM entry so clients can switch sizes
+    /// by model name without requiring the proxy mapping to be restarted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_tags: Vec<String>,
 }
 
 fn default_ollama_base() -> String {
@@ -313,25 +318,35 @@ pub fn generate_litellm_yaml(cfg: &AppConfig) -> Result<String> {
             if let Some(key) = &m.api_key {
                 params["api_key"] = serde_json::Value::String(key.clone());
             }
-            // Primary entry
-            let primary = serde_yaml::to_value(serde_json::json!({
-                "model_name": m.name,
-                "litellm_params": params.clone(),
-            }))
-            .unwrap();
+            let mut entries = vec![model_list_entry(&m.name, params.clone())];
+
             // One extra entry per alias — same litellm_params, different model_name.
-            let aliases: Vec<Value> = m
-                .aliases
-                .iter()
-                .map(|alias| {
-                    serde_yaml::to_value(serde_json::json!({
-                        "model_name": alias,
-                        "litellm_params": params.clone(),
-                    }))
-                    .unwrap()
-                })
-                .collect();
-            std::iter::once(primary).chain(aliases)
+            entries.extend(
+                m.aliases
+                    .iter()
+                    .map(|alias| model_list_entry(alias, params.clone())),
+            );
+
+            // For Ollama, expose every known size as its own concrete model.
+            // This lets callers switch from `family:8b` to `family:30b` by
+            // changing the request model, without rewriting the running proxy
+            // alias or restarting LiteLLM.
+            if m.backend == BackendType::Ollama {
+                entries.extend(
+                    ollama_variant_model_names(m)
+                        .into_iter()
+                        .filter(|model_name| model_name != &m.name)
+                        .map(|model_name| {
+                            let variant_params = serde_json::json!({
+                                "model": format!("ollama/{model_name}"),
+                                "api_base": m.ollama_base,
+                            });
+                            model_list_entry(&model_name, variant_params)
+                        }),
+                );
+            }
+
+            entries
         })
         .collect();
 
@@ -373,6 +388,48 @@ pub fn generate_litellm_yaml(cfg: &AppConfig) -> Result<String> {
 
     let doc = serde_yaml::to_value(doc_json)?;
     serde_yaml::to_string(&doc).context("Serializing litellm config YAML")
+}
+
+fn model_list_entry(model_name: &str, litellm_params: serde_json::Value) -> serde_yaml::Value {
+    serde_yaml::to_value(serde_json::json!({
+        "model_name": model_name,
+        "litellm_params": litellm_params,
+    }))
+    .unwrap()
+}
+
+fn ollama_variant_model_names(model: &ModelConfig) -> Vec<String> {
+    let Some(family) = ollama_family(&model.ollama_model) else {
+        return vec![];
+    };
+    let mut tags = model.variant_tags.clone();
+    if let Some(current_tag) = model.ollama_model.split_once(':').map(|(_, tag)| tag) {
+        tags.push(current_tag.to_string());
+    }
+
+    let mut names = Vec::new();
+    for tag in tags {
+        let tag = tag.trim();
+        if tag.is_empty() || tag == "latest" {
+            continue;
+        }
+        let name = format!("{family}:{tag}");
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn ollama_family(ollama_model: &str) -> Option<&str> {
+    let family = ollama_model
+        .split_once(':')
+        .map_or(ollama_model, |(family, _)| family);
+    if family.is_empty() {
+        None
+    } else {
+        Some(family)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -606,6 +663,7 @@ mod tests {
             api_key: None,
             model_path: None,
             aliases: vec![],
+            variant_tags: vec![],
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -634,6 +692,7 @@ mod tests {
             api_key: None,
             model_path: None,
             aliases: vec![],
+            variant_tags: vec![],
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -656,6 +715,7 @@ mod tests {
             api_key: Some("sk-my-vllm-key".into()),
             model_path: None,
             aliases: vec![],
+            variant_tags: vec![],
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -684,8 +744,29 @@ mod tests {
             yaml.contains("model_name: claude-3"),
             "alias claude-3 missing"
         );
-        // All three entries should point to the same model string.
-        assert_eq!(yaml.matches("ollama/qwen3:30b").count(), 3);
+        // Primary + aliases point to the configured alias, and the current
+        // concrete Ollama tag is also exposed as its own routable model.
+        assert_eq!(yaml.matches("ollama/qwen3:30b").count(), 4);
+    }
+
+    #[test]
+    fn generate_yaml_exposes_ollama_variant_tags() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.models.clear();
+        cfg.models.push(ModelConfig {
+            name: "qwen3".into(),
+            ollama_model: "qwen3:30b".into(),
+            ollama_base: "http://localhost:11434".into(),
+            variant_tags: vec!["8b".into(), "30b".into()],
+            ..Default::default()
+        });
+
+        let yaml = generate_litellm_yaml(&cfg).unwrap();
+        assert!(yaml.contains("model_name: qwen3"));
+        assert!(yaml.contains("model_name: qwen3:8b"));
+        assert!(yaml.contains("model_name: qwen3:30b"));
+        assert!(yaml.contains("ollama/qwen3:8b"));
+        assert!(yaml.contains("ollama/qwen3:30b"));
     }
 
     #[test]

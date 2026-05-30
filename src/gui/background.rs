@@ -2,7 +2,7 @@
 //! component health checks.  All functions in this file run on dedicated
 //! threads and communicate with the GUI via `Arc<Mutex<GuiState>>`.
 
-use crate::config::{data_dir, AppConfig};
+use crate::config::{config_path, data_dir, AppConfig};
 use crate::{backends, gpu, health, ollama, process, setup, stats};
 use process::process_alive;
 use std::path::PathBuf;
@@ -135,6 +135,7 @@ pub(super) fn start_model_tags_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Con
         thread::spawn(move || {
             let tags = ollama::list_registry_tags(&family).unwrap_or_default();
             let description = ollama::fetch_model_description(&family).unwrap_or_default();
+            persist_variant_tags(&family, &tags);
             let mut s = state2.lock().unwrap();
             if let Some(m) = s.models.get_mut(idx) {
                 m.available_tags = Some(tags);
@@ -146,6 +147,33 @@ pub(super) fn start_model_tags_fetch(state: Arc<Mutex<GuiState>>, ctx: egui::Con
             drop(s);
             ctx2.request_repaint();
         });
+    }
+}
+
+fn persist_variant_tags(model_name: &str, tags: &[String]) {
+    if tags.is_empty() {
+        return;
+    }
+
+    let path = config_path();
+    let Ok(mut cfg) = AppConfig::load(&path) else {
+        return;
+    };
+
+    let mut changed = false;
+    for model in cfg.models.iter_mut().filter(|model| {
+        model.name == model_name || model.ollama_model.split(':').next() == Some(model_name)
+    }) {
+        for tag in tags {
+            if tag != "latest" && !model.variant_tags.iter().any(|known| known == tag) {
+                model.variant_tags.push(tag.clone());
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        let _ = cfg.save(&path);
     }
 }
 

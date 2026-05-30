@@ -263,6 +263,7 @@ impl LLMManagerApp {
             ollama_base: OLLAMA_DEFAULT_BASE.to_string(),
             description: String::new(),
             size_hint: String::new(),
+            variant_tags: vec![tag.clone()],
             ..Default::default()
         });
         if let Err(e) = self.config.save(&config_path()) {
@@ -307,6 +308,7 @@ impl LLMManagerApp {
             thread::spawn(move || {
                 let tags = ollama::list_registry_tags(&family).unwrap_or_default();
                 let description = ollama::fetch_model_description(&family).unwrap_or_default();
+                persist_variant_tags(&dname, &tags);
                 let mut s = state2.lock().unwrap();
                 if let Some(m) = s.models.iter_mut().find(|m| m.name == dname) {
                     m.available_tags = Some(tags);
@@ -330,9 +332,13 @@ impl LLMManagerApp {
         &mut self,
         ctx: egui::Context,
         display_name: String,
-        _old_ollama_model: String,
+        old_ollama_model: String,
         new_ollama_model: String,
     ) {
+        if old_ollama_model == new_ollama_model {
+            return;
+        }
+
         // Update config
         if let Some(m) = self
             .config
@@ -342,6 +348,11 @@ impl LLMManagerApp {
         {
             m.ollama_model = new_ollama_model.clone();
             m.size_hint = String::new();
+            if let Some((_, tag)) = new_ollama_model.split_once(':') {
+                if tag != "latest" && !m.variant_tags.iter().any(|t| t == tag) {
+                    m.variant_tags.push(tag.to_string());
+                }
+            }
         }
         let _ = self.config.save(&config_path());
 
@@ -351,16 +362,36 @@ impl LLMManagerApp {
             if let Some(m) = s.models.iter_mut().find(|m| m.name == display_name) {
                 m.ollama_model = new_ollama_model.clone();
                 m.size_hint = String::new();
-                m.status = ModelStatus::NotFound;
+                m.status = ModelStatus::Unknown;
                 m.size_bytes = 0;
                 m.digest = String::new();
+                m.update_check_started = false;
                 m.update_available = None;
             }
             s.console.push_line(format!(
-                "Switched {display_name} to {new_ollama_model}. Use its Download button to pull it."
+                "Switched {display_name} from {old_ollama_model} to {new_ollama_model}."
             ));
         }
         ctx.request_repaint();
+
+        if self.state.lock().unwrap().litellm_pid_alive {
+            let cfg = self.config.clone();
+            let state = Arc::clone(&self.state);
+            let ctx2 = ctx.clone();
+            let display = display_name.clone();
+            let upstream = new_ollama_model.clone();
+            thread::spawn(move || {
+                match sync_litellm_model_alias(&cfg, &display, &upstream) {
+                    Ok(()) => state.lock().unwrap().console.push_line(format!(
+                        "Updated running LiteLLM route for {display} without restart."
+                    )),
+                    Err(e) => state.lock().unwrap().console.push_line(format!(
+                        "! Could not update running LiteLLM route for {display}: {e}"
+                    )),
+                }
+                ctx2.request_repaint();
+            });
+        }
     }
 
     pub(super) fn do_regenerate_key(&mut self, ctx: egui::Context) {
@@ -405,6 +436,7 @@ impl LLMManagerApp {
             api_key: api_key.clone(),
             model_path: None,
             aliases: vec![],
+            variant_tags: vec![],
         });
         if let Err(e) = self.config.save(&config_path()) {
             self.state
@@ -659,5 +691,105 @@ impl LLMManagerApp {
         }
 
         start_split_pull_thread(Arc::clone(&self.state), ctx, display_name, req, target_dir);
+    }
+}
+
+fn persist_variant_tags(model_name: &str, tags: &[String]) {
+    if tags.is_empty() {
+        return;
+    }
+
+    let path = config_path();
+    let Ok(mut cfg) = AppConfig::load(&path) else {
+        return;
+    };
+    let Some(model) = cfg.models.iter_mut().find(|m| m.name == model_name) else {
+        return;
+    };
+
+    let mut changed = false;
+    for tag in tags {
+        if tag != "latest" && !model.variant_tags.iter().any(|t| t == tag) {
+            model.variant_tags.push(tag.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = cfg.save(&path);
+    }
+}
+
+fn sync_litellm_model_alias(
+    cfg: &AppConfig,
+    model_name: &str,
+    upstream_model: &str,
+) -> Result<(), String> {
+    let model = cfg
+        .models
+        .iter()
+        .find(|m| m.name == model_name)
+        .ok_or_else(|| format!("model '{model_name}' not found in config"))?;
+
+    let provider_model = match model.backend {
+        BackendType::Ollama => format!("ollama/{upstream_model}"),
+        BackendType::LlamaCpp | BackendType::OpenAiCompat | BackendType::VLlm => {
+            format!("openai/{upstream_model}")
+        }
+    };
+    let mut litellm_params = serde_json::json!({
+        "model": provider_model,
+        "api_base": model.ollama_base,
+    });
+    if let Some(key) = &model.api_key {
+        litellm_params["api_key"] = serde_json::Value::String(key.clone());
+    }
+
+    let payload = serde_json::json!({
+        "model_name": model_name,
+        "litellm_params": litellm_params,
+    });
+    let base_url = format!("http://{}:{}", cfg.server.host, cfg.server.port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    post_litellm_model_management(
+        &client,
+        &base_url,
+        &cfg.server.api_key,
+        "/model/update",
+        &payload,
+    )
+    .or_else(|_| {
+        post_litellm_model_management(
+            &client,
+            &base_url,
+            &cfg.server.api_key,
+            "/model/new",
+            &payload,
+        )
+    })
+}
+
+fn post_litellm_model_management(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    api_key: &str,
+    path: &str,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
+    let resp = client
+        .post(format!("{base_url}{path}"))
+        .bearer_auth(api_key)
+        .json(payload)
+        .send()
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        let body = resp.text().unwrap_or_default();
+        Err(format!("{path} returned {status}: {body}"))
     }
 }
