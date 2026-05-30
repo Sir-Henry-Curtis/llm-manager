@@ -15,6 +15,14 @@ use crate::app_log;
 use crate::config::{config_path, data_dir, exe, venv_bin_dir, venv_dir, AppConfig};
 use crate::process;
 
+#[cfg(windows)]
+fn no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+}
+#[cfg(not(windows))]
+fn no_window(_cmd: &mut Command) {}
+
 // ---------------------------------------------------------------------------
 // Component status
 // ---------------------------------------------------------------------------
@@ -80,12 +88,15 @@ pub fn component_status() -> ComponentStatus {
 }
 
 fn version_of(cmd: &Path, arg: &str) -> String {
-    Command::new(cmd)
+    let mut command = Command::new(cmd);
+    command
         .arg(arg)
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    no_window(&mut command);
+    command
         .output()
         .ok()
         .map(|o| {
@@ -148,10 +159,13 @@ fn check_ollama_component() -> ComponentInfo {
     let is_ok = ollama_installed();
     let version = if is_ok {
         let cmd = ollama_cmd();
-        Command::new(cmd)
+        let mut command = Command::new(cmd);
+        command
             .arg("--version")
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        no_window(&mut command);
+        command
             .output()
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -199,6 +213,7 @@ where
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::piped());
+    no_window(cmd);
 
     let mut child = cmd.spawn().context("Spawning subprocess")?;
 
@@ -608,10 +623,10 @@ fn create_venv(uv: &Path) -> Result<()> {
     }
 
     let venv_bar = spinner("Creating Python virtual environment...");
-    let status = Command::new(uv)
-        .args(["venv", venv.to_str().unwrap()])
-        .status()
-        .context("Running `uv venv`")?;
+    let mut cmd = Command::new(uv);
+    cmd.args(["venv", venv.to_str().unwrap()]);
+    no_window(&mut cmd);
+    let status = cmd.status().context("Running `uv venv`")?;
 
     venv_bar.finish();
     if !status.success() {
@@ -627,15 +642,17 @@ fn install_litellm(uv: &Path) -> Result<()> {
         "→".blue().bold()
     ));
 
-    let status = Command::new(uv)
-        .args([
+    let mut cmd = Command::new(uv);
+    cmd.args([
             "pip",
             "install",
             "--python",
             venv_python().to_str().unwrap(),
             "litellm[proxy]",
             "prisma",
-        ])
+        ]);
+    no_window(&mut cmd);
+    let status = cmd
         .status()
         .context("Running `uv pip install litellm[proxy] prisma`")?;
 
@@ -653,14 +670,14 @@ fn install_litellm(uv: &Path) -> Result<()> {
         let schema_dir = schema.parent().unwrap();
         let prisma_bin = venv_bin_dir().join(exe("prisma"));
         let path_env = prepend_venv_to_path();
-        let status = Command::new(&prisma_bin)
-            .arg("generate")
+        let mut cmd = Command::new(&prisma_bin);
+        cmd.arg("generate")
             .arg("--schema")
             .arg(&schema)
             .current_dir(schema_dir)
-            .env("PATH", &path_env)
-            .status()
-            .context("Running `prisma generate`")?;
+            .env("PATH", &path_env);
+        no_window(&mut cmd);
+        let status = cmd.status().context("Running `prisma generate`")?;
         if status.success() {
             app_log::push(format!("{} Prisma client generated.", "✓".green()));
         } else {
@@ -680,13 +697,12 @@ fn install_litellm(uv: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn ollama_installed() -> bool {
-    Command::new(ollama_cmd())
-        .arg("--version")
+    let mut cmd = Command::new(ollama_cmd());
+    cmd.arg("--version")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stderr(Stdio::null());
+    no_window(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn ollama_cmd() -> &'static str {
@@ -769,10 +785,10 @@ where
     fs::write(&tmp, &bytes).context("Writing OllamaSetup.exe")?;
 
     // /S = NSIS silent install; installer has no useful stdout, so inherit.
-    let status = Command::new(&tmp)
-        .arg("/S")
-        .status()
-        .context("Running OllamaSetup.exe")?;
+    let mut cmd = Command::new(&tmp);
+    cmd.arg("/S");
+    no_window(&mut cmd);
+    let status = cmd.status().context("Running OllamaSetup.exe")?;
     if !status.success() {
         bail!("OllamaSetup.exe exited {:?}", status.code());
     }

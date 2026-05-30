@@ -1,5 +1,13 @@
 use std::process::Command;
 
+#[cfg(windows)]
+fn no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+}
+#[cfg(not(windows))]
+fn no_window(_cmd: &mut Command) {}
+
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
     pub name: String,
@@ -27,13 +35,13 @@ pub fn detect() -> Option<GpuInfo> {
 }
 
 fn nvidia() -> Option<GpuInfo> {
-    let out = Command::new("nvidia-smi")
-        .args([
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
             "--query-gpu=name,memory.free,memory.total",
             "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
+        ]);
+    no_window(&mut cmd);
+    let out = cmd.output().ok()?;
 
     if !out.status.success() {
         return None;
@@ -101,10 +109,10 @@ mod tests {
 }
 
 fn amd() -> Option<GpuInfo> {
-    let out = Command::new("rocm-smi")
-        .args(["--showmeminfo", "vram", "--json"])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("rocm-smi");
+    cmd.args(["--showmeminfo", "vram", "--json"]);
+    no_window(&mut cmd);
+    let out = cmd.output().ok()?;
 
     if !out.status.success() {
         return None;

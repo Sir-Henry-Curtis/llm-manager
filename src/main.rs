@@ -308,9 +308,14 @@ fn cmd_logs(lines: usize) -> Result<()> {
         return Ok(());
     }
 
-    let status = std::process::Command::new("tail")
-        .args(["-n", &lines.to_string(), log.to_str().unwrap()])
-        .status()?;
+    let mut cmd = std::process::Command::new("tail");
+    cmd.args(["-n", &lines.to_string(), log.to_str().unwrap()]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let status = cmd.status()?;
 
     if !status.success() {
         anyhow::bail!("tail exited with {:?}", status.code());
