@@ -1,7 +1,7 @@
 //! All `do_*` action methods — background-thread launchers for proxy lifecycle,
 //! model downloads, size switches, and key rotation.
 
-use crate::config::{config_path, data_dir, AppConfig, BackendType, ModelConfig};
+use crate::config::{self, config_path, data_dir, AppConfig, BackendType, ModelConfig};
 use crate::{database, health, ollama, process, setup};
 use std::sync::Arc;
 use std::thread;
@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use super::{
     background::{start_component_check, start_pull_thread, start_split_pull_thread},
-    LLMManagerApp, ModelStatus, ModelUiState, PgSetupState, PullRequest, SplitPullRequest,
-    OLLAMA_DEFAULT_BASE,
+    GuiState, LLMManagerApp, ModelStatus, ModelUiState, PgSetupState, PullRequest,
+    SplitPullRequest, OLLAMA_DEFAULT_BASE,
 };
 
 impl LLMManagerApp {
@@ -23,7 +23,16 @@ impl LLMManagerApp {
         ctx.request_repaint();
         thread::spawn(move || {
             tracing::info!("Starting LiteLLM proxy (GUI action)");
-            let cfg = AppConfig::load(&config_path()).unwrap_or(cfg_fallback);
+            let mut cfg = AppConfig::load(&config_path()).unwrap_or(cfg_fallback);
+
+            // Assign ports to any new LlamaCpp models before starting servers.
+            if config::allocate_llama_ports(&mut cfg) {
+                let _ = cfg.save(&config_path());
+            }
+
+            // Start llama-server for each LlamaCpp model; health-gate before LiteLLM.
+            start_llama_servers(&cfg, &state, &ctx);
+
             let result = process::start(&cfg, false);
             let mut s = state.lock().unwrap();
             s.litellm_starting = false;
@@ -38,6 +47,10 @@ impl LLMManagerApp {
 
     pub(super) fn do_stop(&self, ctx: egui::Context) {
         let state = Arc::clone(&self.state);
+
+        // Stop all llama-server instances before handing off to the background thread.
+        stop_llama_servers(&state);
+
         state.lock().unwrap().litellm_stopping = true;
         ctx.request_repaint();
         thread::spawn(move || {
@@ -46,6 +59,34 @@ impl LLMManagerApp {
                 tracing::error!("LiteLLM stop failed: {e}");
             }
             state.lock().unwrap().litellm_stopping = false;
+            ctx.request_repaint();
+        });
+    }
+
+    /// Download and install the llama-server binary, streaming progress to the console.
+    pub(super) fn do_install_llama_server(&self, ctx: egui::Context) {
+        let state = Arc::clone(&self.state);
+        {
+            let mut s = state.lock().unwrap();
+            s.llama_installing = true;
+            s.console.push_line("── Installing llama-server ──".to_string());
+        }
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let log = {
+                let state = Arc::clone(&state);
+                let ctx = ctx.clone();
+                move |msg: String| {
+                    state.lock().unwrap().console.push_line(msg);
+                    ctx.request_repaint();
+                }
+            };
+            match setup::install_llama_server_logged(&log) {
+                Ok(()) => log("✓ llama-server installed".to_string()),
+                Err(e) => log(format!("✗ Install failed: {e}")),
+            }
+            state.lock().unwrap().llama_installing = false;
+            start_component_check(Arc::clone(&state), ctx.clone());
             ctx.request_repaint();
         });
     }
@@ -437,6 +478,7 @@ impl LLMManagerApp {
             model_path: None,
             aliases: vec![],
             variant_tags: vec![],
+            llama_server_port: None,
         });
         if let Err(e) = self.config.save(&config_path()) {
             self.state
@@ -791,5 +833,165 @@ fn post_litellm_model_management(
     } else {
         let body = resp.text().unwrap_or_default();
         Err(format!("{path} returned {status}: {body}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// llama-server lifecycle helpers (free functions — called from do_start/do_stop)
+// ---------------------------------------------------------------------------
+
+/// Spawn a llama-server instance for every `LlamaCpp` model in `cfg` that has
+/// both a `model_path` and a `llama_server_port`.  After spawning all of them,
+/// waits up to 30 s per-model for `/health` to return 200 before continuing.
+/// Runs synchronously on the `do_start` background thread.
+fn start_llama_servers(
+    cfg: &AppConfig,
+    state: &Arc<std::sync::Mutex<GuiState>>,
+    ctx: &egui::Context,
+) {
+    use crate::config::exe;
+    use std::process::Stdio;
+
+    let llama_bin = {
+        let bundled = data_dir().join("bin").join(exe("llama-server"));
+        if bundled.exists() {
+            bundled
+        } else {
+            std::path::PathBuf::from(exe("llama-server"))
+        }
+    };
+
+    let push = |msg: String| {
+        state.lock().unwrap().console.push_line(msg);
+        ctx.request_repaint();
+    };
+
+    for model in &cfg.models {
+        if model.backend != BackendType::LlamaCpp {
+            continue;
+        }
+        let model_path = match &model.model_path {
+            Some(p) => p.clone(),
+            None => {
+                push(format!(
+                    "⚠ {} has no model_path — skipping llama-server start",
+                    model.name
+                ));
+                continue;
+            }
+        };
+        let port = match model.llama_server_port {
+            Some(p) => p,
+            None => {
+                push(format!(
+                    "⚠ {} has no port — skipping llama-server start",
+                    model.name
+                ));
+                continue;
+            }
+        };
+
+        // Skip if already tracked
+        if state.lock().unwrap().llama_pids.contains_key(&model.name) {
+            continue;
+        }
+
+        push(format!(
+            "Starting llama-server for {} on port {port}…",
+            model.name
+        ));
+
+        let mut cmd = std::process::Command::new(&llama_bin);
+        cmd.args([
+            "--model",
+            model_path.to_str().unwrap_or(""),
+            "--port",
+            &port.to_string(),
+            "--host",
+            "127.0.0.1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+
+        match cmd.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                // Detach the child — we track it by PID and wait in a cleanup thread.
+                let state_clone = Arc::clone(state);
+                let model_name_clone = model.name.clone();
+                let ctx_clone = ctx.clone();
+                thread::spawn(move || {
+                    // Wait for natural exit so the OS can reap the process.
+                    drop(child.wait_with_output());
+                    state_clone
+                        .lock()
+                        .unwrap()
+                        .llama_pids
+                        .remove(&model_name_clone);
+                    ctx_clone.request_repaint();
+                });
+
+                state.lock().unwrap().llama_pids.insert(model.name.clone(), pid);
+                push(format!("  llama-server PID {pid} (port {port})"));
+
+                // Health-gate: poll /health for up to 30 s.
+                let health_url = format!("http://127.0.0.1:{port}/health");
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .unwrap_or_default();
+                let deadline =
+                    std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    if std::time::Instant::now() >= deadline {
+                        push(format!(
+                            "  ⚠ llama-server on port {port} did not become healthy within 30 s"
+                        ));
+                        break;
+                    }
+                    if client
+                        .get(&health_url)
+                        .send()
+                        .is_ok_and(|r| r.status().is_success())
+                    {
+                        push(format!("  ✓ llama-server ready on port {port}"));
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+            Err(e) => {
+                push(format!(
+                    "  ✗ Failed to start llama-server for {}: {e}",
+                    model.name
+                ));
+            }
+        }
+    }
+}
+
+/// Send SIGTERM / `taskkill /F` to every tracked llama-server PID and clear
+/// the pid map.  Called synchronously from `do_stop` before the LiteLLM
+/// stop thread is spawned.
+fn stop_llama_servers(state: &Arc<std::sync::Mutex<GuiState>>) {
+    let pids: Vec<(String, u32)> = state
+        .lock()
+        .unwrap()
+        .llama_pids
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+
+    for (name, pid) in pids {
+        tracing::info!("Stopping llama-server for {name} (PID {pid})");
+        if let Err(e) = process::kill_by_pid(pid) {
+            tracing::warn!("Failed to stop llama-server for {name}: {e}");
+        }
+        state.lock().unwrap().llama_pids.remove(&name);
     }
 }

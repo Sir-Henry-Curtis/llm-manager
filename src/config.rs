@@ -204,10 +204,39 @@ pub struct ModelConfig {
     /// by model name without requiring the proxy mapping to be restarted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variant_tags: Vec<String>,
+    /// TCP port for the llama-server instance serving this LlamaCpp model.
+    /// Assigned automatically at startup via `allocate_llama_ports()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_server_port: Option<u16>,
 }
 
 fn default_ollama_base() -> String {
     "http://localhost:11434".into()
+}
+
+/// Assign a unique TCP port (starting from 8080) to every `LlamaCpp` model
+/// that doesn't already have one.  Returns `true` if any port was assigned
+/// (the caller should then save the config to disk).
+pub fn allocate_llama_ports(cfg: &mut AppConfig) -> bool {
+    let mut used: std::collections::HashSet<u16> = cfg
+        .models
+        .iter()
+        .filter_map(|m| m.llama_server_port)
+        .collect();
+    let mut changed = false;
+    for model in &mut cfg.models {
+        if model.backend != BackendType::LlamaCpp || model.llama_server_port.is_some() {
+            continue;
+        }
+        let mut port = 8080u16;
+        while used.contains(&port) {
+            port += 1;
+        }
+        model.llama_server_port = Some(port);
+        used.insert(port);
+        changed = true;
+    }
+    changed
 }
 
 impl AppConfig {
@@ -509,6 +538,59 @@ mod tests {
     }
 
     #[test]
+    fn allocate_ports_assigns_sequentially() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.models = vec![
+            ModelConfig {
+                name: "m1".into(),
+                backend: BackendType::LlamaCpp,
+                ..Default::default()
+            },
+            ModelConfig {
+                name: "m2".into(),
+                backend: BackendType::LlamaCpp,
+                ..Default::default()
+            },
+        ];
+        assert!(allocate_llama_ports(&mut cfg));
+        assert_eq!(cfg.models[0].llama_server_port, Some(8080));
+        assert_eq!(cfg.models[1].llama_server_port, Some(8081));
+    }
+
+    #[test]
+    fn allocate_ports_skips_existing() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.models = vec![
+            ModelConfig {
+                name: "m1".into(),
+                backend: BackendType::LlamaCpp,
+                llama_server_port: Some(8080),
+                ..Default::default()
+            },
+            ModelConfig {
+                name: "m2".into(),
+                backend: BackendType::LlamaCpp,
+                ..Default::default()
+            },
+        ];
+        assert!(allocate_llama_ports(&mut cfg));
+        assert_eq!(cfg.models[0].llama_server_port, Some(8080));
+        assert_eq!(cfg.models[1].llama_server_port, Some(8081));
+    }
+
+    #[test]
+    fn allocate_ports_ollama_models_ignored() {
+        let mut cfg = AppConfig::default_with_models();
+        cfg.models = vec![ModelConfig {
+            name: "m".into(),
+            backend: BackendType::Ollama,
+            ..Default::default()
+        }];
+        assert!(!allocate_llama_ports(&mut cfg));
+        assert!(cfg.models[0].llama_server_port.is_none());
+    }
+
+    #[test]
     fn generate_api_key_is_nonempty_and_unique() {
         let a = generate_api_key();
         let b = generate_api_key();
@@ -664,6 +746,7 @@ mod tests {
             model_path: None,
             aliases: vec![],
             variant_tags: vec![],
+            llama_server_port: None,
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -693,6 +776,7 @@ mod tests {
             model_path: None,
             aliases: vec![],
             variant_tags: vec![],
+            llama_server_port: None,
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();
@@ -716,6 +800,7 @@ mod tests {
             model_path: None,
             aliases: vec![],
             variant_tags: vec![],
+            llama_server_port: None,
         });
 
         let yaml = generate_litellm_yaml(&cfg).unwrap();

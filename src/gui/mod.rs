@@ -228,6 +228,10 @@ pub struct GuiState {
     pub lmstudio_models: Vec<crate::backends::LmStudioModel>,
     pub lmstudio_scan_done: bool,
     pub pg_setup: PgSetupState,
+    /// PIDs of running llama-server child processes, keyed by model display name.
+    pub llama_pids: HashMap<String, u32>,
+    /// True while a llama-server install is in progress.
+    pub llama_installing: bool,
 }
 
 impl GuiState {
@@ -313,6 +317,8 @@ impl GuiState {
             lmstudio_models: Vec::new(),
             lmstudio_scan_done: false,
             pg_setup: PgSetupState::Idle,
+            llama_pids: HashMap::new(),
+            llama_installing: false,
         }
     }
 }

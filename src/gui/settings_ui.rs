@@ -43,7 +43,10 @@ impl LLMManagerApp {
     }
 
     fn draw_settings_components(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let health = self.state.lock().unwrap().install_health.clone();
+        let (health, llama_installing) = {
+            let s = self.state.lock().unwrap();
+            (s.install_health.clone(), s.llama_installing)
+        };
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Component Status").strong());
@@ -95,8 +98,17 @@ impl LLMManagerApp {
                             &info.version
                         };
                         ui.label(RichText::new(ver).monospace().small().weak());
-                        if !info.is_ok && ui.small_button("Reinstall").clicked() {
-                            self.do_repair(ctx.clone());
+                        if !info.is_ok {
+                            if *name == "llama-server" {
+                                // llama-server has its own install path (not do_repair)
+                                if llama_installing {
+                                    ui.add(egui::Spinner::new().size(12.0));
+                                } else if ui.small_button("Install").clicked() {
+                                    self.do_install_llama_server(ctx.clone());
+                                }
+                            } else if *required && ui.small_button("Reinstall").clicked() {
+                                self.do_repair(ctx.clone());
+                            }
                         }
                         ui.end_row();
                     }

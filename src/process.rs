@@ -399,6 +399,12 @@ fn kill_process(_pid: u32) -> Result<()> {
     bail!("Process termination not supported on this platform");
 }
 
+/// Send SIGTERM (Unix) or `taskkill /F` (Windows) to the given PID.
+/// Used by llama-server lifecycle management.
+pub fn kill_by_pid(pid: u32) -> Result<()> {
+    kill_process(pid)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

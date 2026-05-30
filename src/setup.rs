@@ -613,6 +613,174 @@ fn set_executable(_path: &Path) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// llama-server install
+// ---------------------------------------------------------------------------
+
+/// Platform-specific substring used to select the right GitHub release asset.
+/// Prefers CPU builds for maximum compatibility; GPU variants can be installed
+/// manually and placed in `{data_dir}/bin/` to override.
+fn llama_server_asset_pattern() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "win-avx2-x64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-arm64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "ubuntu-x64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "ubuntu-arm64"
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        "unknown-platform"
+    }
+}
+
+/// Query the GitHub releases API and return `(download_url, asset_filename)`
+/// for the current platform's llama-server binary.
+pub fn fetch_llama_server_asset_url() -> Result<(String, String)> {
+    fetch_llama_server_asset_url_from("https://api.github.com")
+}
+
+pub(crate) fn fetch_llama_server_asset_url_from(api_base: &str) -> Result<(String, String)> {
+    let url = format!("{api_base}/repos/ggml-org/llama.cpp/releases/latest");
+    let json: serde_json::Value = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(concat!("llm-manager/", env!("CARGO_PKG_VERSION")))
+        .build()?
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .with_context(|| format!("GET {url}"))?
+        .error_for_status()
+        .with_context(|| format!("GitHub API error for {url}"))?
+        .json()
+        .context("Parsing GitHub release JSON")?;
+
+    let pattern = llama_server_asset_pattern();
+    let assets = json
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| anyhow::anyhow!("No 'assets' array in GitHub release response"))?;
+
+    for asset in assets {
+        let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let dl_url = asset
+            .get("browser_download_url")
+            .and_then(|u| u.as_str())
+            .unwrap_or("");
+        // Skip CUDA runtime redistributable packages; we only want the main binary archive
+        if name.contains(pattern) && !name.contains("cudart") {
+            return Ok((dl_url.to_string(), name.to_string()));
+        }
+    }
+
+    anyhow::bail!(
+        "No llama.cpp release asset found for platform pattern '{pattern}'. \
+         Visit https://github.com/ggml-org/llama.cpp/releases to download manually \
+         and place llama-server in {}/bin/.",
+        data_dir().display()
+    )
+}
+
+/// Download the latest llama-server binary for this platform and install it
+/// to `{data_dir}/bin/llama-server[.exe]`.  Progress lines are sent to `log`.
+pub fn install_llama_server_logged<F>(log: &F) -> Result<()>
+where
+    F: Fn(String),
+{
+    log("Fetching latest llama.cpp release info…".to_string());
+    let (asset_url, asset_name) = fetch_llama_server_asset_url()?;
+    log(format!("Downloading {asset_name}…"));
+
+    let bytes = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent(concat!("llm-manager/", env!("CARGO_PKG_VERSION")))
+        .build()?
+        .get(&asset_url)
+        .send()
+        .with_context(|| format!("GET {asset_url}"))?
+        .error_for_status()?
+        .bytes()
+        .context("Reading llama.cpp download body")?;
+
+    log(format!(
+        "Downloaded {:.1} MB — extracting llama-server…",
+        bytes.len() as f64 / 1_048_576.0
+    ));
+
+    let dest_dir = data_dir().join("bin");
+    fs::create_dir_all(&dest_dir).context("Creating bin directory")?;
+    let dest = dest_dir.join(exe("llama-server"));
+
+    if asset_name.ends_with(".zip") {
+        extract_binary_from_zip(&bytes, exe("llama-server"), &dest)?;
+    } else {
+        extract_binary_from_targz(&bytes, exe("llama-server"), &dest)?;
+    }
+
+    log(format!("✓ llama-server installed to {}", dest.display()));
+    Ok(())
+}
+
+fn extract_binary_from_zip(bytes: &[u8], target_name: String, dest: &Path) -> Result<()> {
+    use zip::ZipArchive;
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive = ZipArchive::new(cursor).context("Opening ZIP archive")?;
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).context("Reading ZIP entry")?;
+        let name = file.name().to_string();
+        if name.ends_with(&target_name) {
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).context("Extracting binary")?;
+            fs::write(dest, &buf).context("Writing binary to disk")?;
+            set_executable(dest)?;
+            return Ok(());
+        }
+    }
+    anyhow::bail!("{target_name} not found inside ZIP archive")
+}
+
+fn extract_binary_from_targz(bytes: &[u8], target_name: String, dest: &Path) -> Result<()> {
+    let gz = GzDecoder::new(std::io::Cursor::new(bytes));
+    let mut archive = Archive::new(gz);
+    for entry in archive.entries().context("Reading tar archive")? {
+        let mut entry = entry.context("Reading tar entry")?;
+        let path = entry.path().context("Reading entry path")?.to_path_buf();
+        let fname = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if fname == target_name {
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .context("Extracting binary from tar")?;
+            fs::write(dest, &buf).context("Writing binary to disk")?;
+            set_executable(dest)?;
+            return Ok(());
+        }
+    }
+    anyhow::bail!("{target_name} not found inside tar.gz archive")
+}
+
+// ---------------------------------------------------------------------------
 // Internals — venv + litellm install (CLI path)
 // ---------------------------------------------------------------------------
 
@@ -878,6 +1046,54 @@ fn ensure_ollama_cli() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_llama_server_asset_url_finds_platform_asset() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", "/repos/ggml-org/llama.cpp/releases/latest")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "assets": [
+                    {"name":"llama-b9999-bin-win-avx2-x64.zip","browser_download_url":"https://example.com/win.zip"},
+                    {"name":"llama-b9999-bin-macos-arm64.zip","browser_download_url":"https://example.com/mac-arm.zip"},
+                    {"name":"llama-b9999-bin-macos-x64.zip","browser_download_url":"https://example.com/mac-x64.zip"},
+                    {"name":"llama-b9999-bin-ubuntu-x64.tar.gz","browser_download_url":"https://example.com/linux.tar.gz"},
+                    {"name":"llama-b9999-bin-ubuntu-arm64.tar.gz","browser_download_url":"https://example.com/linux-arm.tar.gz"},
+                    {"name":"cudart-llama-b9999-bin-win-cuda-x64.zip","browser_download_url":"https://example.com/cudart.zip"}
+                ]
+            }"#,
+            )
+            .create();
+
+        let result = fetch_llama_server_asset_url_from(&server.url());
+        assert!(
+            result.is_ok(),
+            "Expected a matching asset on this platform: {:?}",
+            result.err()
+        );
+        let (url, name) = result.unwrap();
+        assert!(!url.is_empty(), "download URL must not be empty");
+        assert!(name.contains("llama-b9999"), "expected versioned asset name, got: {name}");
+        // cudart-only packages must be excluded
+        assert!(!name.contains("cudart"), "cudart-only package must be skipped");
+    }
+
+    #[test]
+    fn fetch_llama_server_asset_url_fails_on_empty_assets() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", "/repos/ggml-org/llama.cpp/releases/latest")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"assets": []}"#)
+            .create();
+
+        let result = fetch_llama_server_asset_url_from(&server.url());
+        assert!(result.is_err(), "Empty assets list should return an error");
+    }
 
     /// A nonexistent binary path must produce is_ok=false and an empty version.
     #[test]

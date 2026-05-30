@@ -536,6 +536,25 @@ impl LLMManagerApp {
                     });
                 });
 
+                // ── llama-server not-installed banner (LlamaCpp models only) ──
+                if !is_ollama && model.backend == crate::config::BackendType::LlamaCpp {
+                    let llama_ok = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .install_health
+                        .as_ref()
+                        .map(|h| h.llama_server.is_ok)
+                        .unwrap_or(true); // don't show while still checking
+                    if !llama_ok {
+                        ui.label(
+                            RichText::new("⚠ llama-server not installed — Settings → Components")
+                                .small()
+                                .color(Color32::from_rgb(220, 180, 60)),
+                        );
+                    }
+                }
+
                 // ── Row 2: tag · VRAM badge ───────────────────────────────────
                 ui.horizontal(|ui| {
                     ui.label(
