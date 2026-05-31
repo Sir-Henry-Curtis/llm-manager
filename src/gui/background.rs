@@ -886,9 +886,27 @@ fn poll_once(state: &Arc<Mutex<GuiState>>, ctx: &egui::Context, sys: &mut sysinf
     s.ollama_online = ollama_ok;
     s.ollama_loaded = loaded_models;
     if gpu_info.is_some() {
-        s.gpu_info = gpu_info;
+        s.gpu_info = gpu_info.clone();
     }
     s.cpu_usage = cpu_frac;
+
+    // Rolling history for sparklines (cap at 60 samples ≈ 4 min at 4 s/poll).
+    const HISTORY_CAP: usize = 60;
+    if let Some(ref gpu) = gpu_info {
+        let frac = if gpu.total_mb > 0 {
+            (gpu.total_mb - gpu.free_mb) as f32 / gpu.total_mb as f32
+        } else {
+            0.0
+        };
+        s.vram_history.push_back(frac.clamp(0.0, 1.0));
+        if s.vram_history.len() > HISTORY_CAP {
+            s.vram_history.pop_front();
+        }
+    }
+    s.cpu_history.push_back(cpu_frac.clamp(0.0, 1.0));
+    if s.cpu_history.len() > HISTORY_CAP {
+        s.cpu_history.pop_front();
+    }
 
     // Models that have a digest but haven't had an update check started yet.
     let mut update_check_needed: Vec<(String, String, String)> = Vec::new();

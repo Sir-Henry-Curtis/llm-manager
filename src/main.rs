@@ -82,6 +82,18 @@ enum Commands {
     /// Manage model configuration
     #[command(subcommand)]
     Config(ConfigCommands),
+
+    /// Export the current config as a Docker Compose stack
+    ///
+    /// Writes docker-compose.yml and litellm_config.yaml to the output
+    /// directory (default: current working directory).  The compose stack
+    /// includes Ollama and a LiteLLM container pre-configured with the
+    /// current models and API key.
+    ExportDockerCompose {
+        /// Directory to write the output files into (default: current dir)
+        #[arg(long, default_value = ".")]
+        output_dir: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -184,6 +196,9 @@ fn main() -> Result<()> {
             } => cmd_config_add_mcp_server(name, url, command, args),
             ConfigCommands::RemoveMcpServer { name } => cmd_config_remove_mcp_server(name),
         },
+        Some(Commands::ExportDockerCompose { output_dir }) => {
+            cmd_export_docker_compose(output_dir)
+        }
     }
 }
 
@@ -497,6 +512,35 @@ fn cmd_config_remove_mcp_server(name: String) -> Result<()> {
         "{} Removed MCP server '{}'.",
         "✓".green().bold(),
         name.cyan()
+    ));
+    Ok(())
+}
+
+fn cmd_export_docker_compose(output_dir: std::path::PathBuf) -> Result<()> {
+    let cfg = load_or_default()?;
+    std::fs::create_dir_all(&output_dir)?;
+
+    let compose = config::generate_docker_compose(&cfg);
+    let compose_path = output_dir.join("docker-compose.yml");
+    std::fs::write(&compose_path, &compose)?;
+    app_log::push(format!(
+        "{} Wrote {}",
+        "✓".green().bold(),
+        compose_path.display()
+    ));
+
+    let litellm_yaml = config::generate_litellm_yaml(&cfg)?;
+    let yaml_path = output_dir.join("litellm_config.yaml");
+    std::fs::write(&yaml_path, &litellm_yaml)?;
+    app_log::push(format!(
+        "{} Wrote {}",
+        "✓".green().bold(),
+        yaml_path.display()
+    ));
+
+    app_log::push(format!(
+        "\nRun with: {}",
+        "docker compose up -d".cyan()
     ));
     Ok(())
 }

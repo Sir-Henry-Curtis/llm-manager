@@ -8,12 +8,21 @@ use std::path::{Path, PathBuf};
 // App config (stored as TOML in the data directory)
 // ---------------------------------------------------------------------------
 
+/// Root configuration for llm-manager, stored as TOML in the platform data
+/// directory (e.g. `~/.local/share/llm-manager/config.toml` on Linux).
+///
+/// All fields have `#[serde(default)]` so an empty or partial TOML file is
+/// valid — missing fields are filled from defaults.  Adding new fields is
+/// always backward-compatible.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// LiteLLM proxy server configuration (host, port, API key, database URL).
     #[serde(default)]
     pub server: ServerConfig,
+    /// Configured models exposed through the LiteLLM proxy.
     #[serde(default)]
     pub models: Vec<ModelConfig>,
+    /// MCP server definitions forwarded to LiteLLM.
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
     /// Hide the main window on launch when the proxy is already running.
@@ -123,19 +132,22 @@ pub struct McpServerConfig {
     pub env: HashMap<String, String>,
 }
 
+/// LiteLLM proxy server parameters stored under the `[server]` TOML section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
+    /// Host address the LiteLLM process binds to. Defaults to `"localhost"`.
     #[serde(default = "default_host")]
     pub host: String,
+    /// TCP port the LiteLLM proxy listens on. Defaults to `4000`.
     #[serde(default = "default_port")]
     pub port: u16,
     /// Bearer token required by the LiteLLM proxy (`master_key`).
-    /// Generated on first run and persisted in config.toml.
+    /// Generated on first run and persisted in `config.toml`.
     #[serde(default = "generate_api_key")]
     pub api_key: String,
-    /// Database URL for LiteLLM's admin UI. Defaults to a local SQLite file.
-    /// Override with a PostgreSQL URL if SQLite is insufficient:
-    ///   database_url = "postgresql://user:pass@localhost/litellm"
+    /// Optional database URL forwarded to LiteLLM.  When `None`, the proxy
+    /// runs without a database (API works; admin UI and virtual keys require
+    /// a database).  Accepts both PostgreSQL and SQLite URLs.
     #[serde(default)]
     pub database_url: Option<String>,
 }
@@ -475,6 +487,53 @@ fn ollama_family(ollama_model: &str) -> Option<&str> {
     } else {
         Some(family)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Docker Compose export
+// ---------------------------------------------------------------------------
+
+/// Generate a `docker-compose.yml` string for the current configuration.
+///
+/// The compose stack includes:
+/// - `ollama`: the Ollama model server (port 11434)
+/// - `litellm`: LiteLLM proxy pre-configured with the current API key and
+///   models, reading from `./litellm_config.yaml` mounted into the container
+///
+/// The caller is responsible for also writing the companion
+/// `litellm_config.yaml` (use [`generate_litellm_yaml`]).
+pub fn generate_docker_compose(cfg: &AppConfig) -> String {
+    let port = cfg.server.port;
+    let key = &cfg.server.api_key;
+    format!(
+        r#"version: '3.8'
+
+services:
+  ollama:
+    image: ollama/ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    restart: unless-stopped
+    ports:
+      - "{port}:{port}"
+    environment:
+      LITELLM_MASTER_KEY: "{key}"
+    volumes:
+      - ./litellm_config.yaml:/app/litellm_config.yaml
+    command: ["--config", "/app/litellm_config.yaml", "--port", "{port}"]
+    depends_on:
+      - ollama
+
+volumes:
+  ollama_data:
+"#
+    )
 }
 
 // ---------------------------------------------------------------------------

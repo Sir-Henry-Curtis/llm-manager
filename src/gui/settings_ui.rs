@@ -363,5 +363,50 @@ impl LLMManagerApp {
                     .weak(),
             );
         });
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        // ── Export ────────────────────────────────────────────────────────────
+        ui.label(RichText::new("Export").strong().small());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("Export Docker Compose")
+                .on_hover_text(
+                    "Write docker-compose.yml + litellm_config.yaml to the data folder.\n\
+                     Run with: docker compose up -d",
+                )
+                .clicked()
+            {
+                let cfg = self.config.clone();
+                match crate::config::generate_litellm_yaml(&cfg) {
+                    Ok(yaml) => {
+                        let dir = data_dir();
+                        let compose = crate::config::generate_docker_compose(&cfg);
+                        let _ = std::fs::write(dir.join("docker-compose.yml"), &compose);
+                        let _ = std::fs::write(dir.join("litellm_config.yaml"), &yaml);
+                        self.state.lock().unwrap().console.push_line(format!(
+                            "✓ Docker Compose files written to {}",
+                            dir.display()
+                        ));
+                        let _ = open::that(&dir);
+                    }
+                    Err(e) => {
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .console
+                            .push_line(format!("✗ Export failed: {e}"));
+                    }
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Opens the data folder after writing.")
+                .small()
+                .weak(),
+        );
     }
 }

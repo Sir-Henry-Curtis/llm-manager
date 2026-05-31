@@ -228,6 +228,11 @@ pub struct GuiState {
     pub lmstudio_models: Vec<crate::backends::LmStudioModel>,
     pub lmstudio_scan_done: bool,
     pub pg_setup: PgSetupState,
+    /// Rolling 60-sample VRAM usage history (fraction 0.0–1.0), oldest first.
+    /// Populated every poll cycle when a GPU is detected.
+    pub vram_history: VecDeque<f32>,
+    /// Rolling 60-sample CPU usage history (fraction 0.0–1.0), oldest first.
+    pub cpu_history: VecDeque<f32>,
     /// PIDs of running llama-server child processes, keyed by model display name.
     pub llama_pids: HashMap<String, u32>,
     /// True while a llama-server install is in progress.
@@ -325,6 +330,8 @@ impl GuiState {
             lmstudio_models: Vec::new(),
             lmstudio_scan_done: false,
             pg_setup: PgSetupState::Idle,
+            vram_history: VecDeque::new(),
+            cpu_history: VecDeque::new(),
             llama_pids: HashMap::new(),
             llama_installing: false,
             update_info: None,
@@ -588,9 +595,13 @@ impl eframe::App for LLMManagerApp {
                 });
             });
 
-            // System resource bars
+            // System resource bars + rolling sparklines
             {
                 let s = self.state.lock().unwrap();
+                let vram_hist: Vec<f64> =
+                    s.vram_history.iter().map(|&f| f as f64).collect();
+                let cpu_hist: Vec<f64> =
+                    s.cpu_history.iter().map(|&f| f as f64).collect();
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     if let Some(gpu) = &s.gpu_info {
@@ -600,6 +611,7 @@ impl eframe::App for LLMManagerApp {
                                 .color(Color32::from_rgb(155, 155, 155)),
                         );
                         draw_vram_bar(ui, gpu, &s.ollama_loaded);
+                        draw_sparkline(ui, &vram_hist, 50.0, 14.0);
 
                         for m in &s.ollama_loaded {
                             ui.label(
@@ -614,9 +626,10 @@ impl eframe::App for LLMManagerApp {
                         }
                     }
 
-                    // CPU bar pinned to the far right
+                    // CPU bar + sparkline pinned to the far right
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         draw_cpu_bar(ui, s.cpu_usage);
+                        draw_sparkline(ui, &cpu_hist, 50.0, 14.0);
                     });
                 });
             }

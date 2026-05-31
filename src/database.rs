@@ -283,9 +283,15 @@ fn init_pg_cluster(log: &dyn Fn(String)) -> Result<()> {
         data_dir.display()
     ));
 
-    // Write a temporary superuser password file (required by --pwfile flag)
+    // Write a temporary superuser password file (required by --pwfile flag).
+    // A random password is generated for the superuser — it is only needed
+    // during initdb and is deleted immediately afterward.  The embedded
+    // PostgreSQL binds to 127.0.0.1 only and is not intended for production
+    // use; users needing real security should configure their own PostgreSQL
+    // instance via the DATABASE_URL setting.
+    let pg_init_password = crate::config::generate_api_key();
     let pw_file = crate::config::data_dir().join(".pg_pw.tmp");
-    fs::write(&pw_file, "litellm-admin").context("Writing superuser password file")?;
+    fs::write(&pw_file, &pg_init_password).context("Writing superuser password file")?;
 
     let mut cmd = Command::new(&initdb);
     cmd.args([
