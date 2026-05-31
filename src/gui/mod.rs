@@ -378,6 +378,8 @@ pub struct LLMManagerApp {
     pub(super) add_backend_error: Option<String>,
     lmstudio_scan_started: bool,
     mcp_discover_started: bool,
+    /// System tray icon and menu (None on Linux or when tray creation fails).
+    pub(super) tray: Option<crate::tray::TrayState>,
 }
 
 impl LLMManagerApp {
@@ -396,6 +398,9 @@ impl LLMManagerApp {
         start_app_log_forwarder(log_rx, Arc::clone(&state), cc.egui_ctx.clone());
 
         let db_url = config.server.database_url.clone().unwrap_or_default();
+
+        // Tray icon is created on the main thread (required by macOS).
+        let tray = crate::tray::TrayState::new();
 
         Self {
             state,
@@ -436,6 +441,7 @@ impl LLMManagerApp {
             add_backend_error: None,
             lmstudio_scan_started: false,
             mcp_discover_started: false,
+            tray,
         }
     }
 }
@@ -476,6 +482,36 @@ impl eframe::App for LLMManagerApp {
         }
 
         ctx.request_repaint_after(Duration::from_secs(3));
+
+        // ── Tray icon: poll events + update status ───────────────────────────
+        if let Some(tray) = &self.tray {
+            let (running, model_count) = {
+                let s = self.state.lock().unwrap();
+                (s.litellm_api_ok, s.models.len())
+            };
+            tray.update(running, model_count);
+            for action in tray.poll() {
+                use crate::tray::TrayAction;
+                match action {
+                    TrayAction::ShowWindow => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    TrayAction::StartProxy => self.do_start(ctx.clone()),
+                    TrayAction::StopProxy => self.do_stop(ctx.clone()),
+                    TrayAction::RestartProxy => self.do_restart(ctx.clone()),
+                    TrayAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                }
+            }
+        }
+
+        // ── Close-to-tray: hide the window instead of quitting ───────────────
+        // Only intercept if a tray icon is active — without a tray the user
+        // would have no way to get back to the window.
+        if self.tray.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
 
         // ── Menu bar (outermost top panel) ───────────────────────────────────
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {

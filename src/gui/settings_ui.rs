@@ -275,14 +275,70 @@ impl LLMManagerApp {
 
     fn draw_settings_advanced(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Advanced").strong().small());
+        ui.add_space(8.0);
+
+        // ── OS Integration ────────────────────────────────────────────────────
+        ui.label(RichText::new("OS Integration").strong().small());
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("Additional options will appear here in a future release.")
-                .weak()
-                .small(),
-        );
+
+        // Launch at login
+        let mut launch_at_login = self.config.launch_at_login;
+        if ui
+            .checkbox(&mut launch_at_login, "Launch at login")
+            .on_hover_text(
+                "Register llm-manager to start automatically when you log in.\n\
+                 The proxy will be available before you open any window.",
+            )
+            .changed()
+        {
+            match crate::autostart::set_autostart(launch_at_login) {
+                Ok(()) => {
+                    self.config.launch_at_login = launch_at_login;
+                    let _ = self.config.save(&config_path());
+                }
+                Err(e) => {
+                    tracing::warn!("Autostart toggle failed: {e}");
+                }
+            }
+        }
+
+        ui.add_space(4.0);
+
+        // Start minimized
+        let mut start_minimized = self.config.start_minimized;
+        if ui
+            .checkbox(&mut start_minimized, "Start minimized to tray")
+            .on_hover_text(
+                "Hide the main window on launch when the proxy is already running.\n\
+                 Click the tray icon to show the window.",
+            )
+            .changed()
+        {
+            self.config.start_minimized = start_minimized;
+            let _ = self.config.save(&config_path());
+        }
+
+        // Explain tray availability
+        #[cfg(target_os = "linux")]
+        {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "ⓘ System tray requires libappindicator3 on Linux. \
+                     Start minimized has no effect without a tray icon.",
+                )
+                .small()
+                .weak(),
+            );
+        }
 
         ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        // ── Diagnostics ───────────────────────────────────────────────────────
+        ui.label(RichText::new("Diagnostics").strong().small());
+        ui.add_space(4.0);
         let log_path = data_dir().join("llm-manager.log");
         ui.horizontal(|ui| {
             ui.label(RichText::new("App log:").small().weak());

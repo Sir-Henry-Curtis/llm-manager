@@ -6,6 +6,7 @@
 )]
 
 mod app_log;
+mod autostart;
 mod backends;
 mod config;
 mod console;
@@ -18,6 +19,7 @@ mod ollama;
 mod process;
 mod setup;
 mod stats;
+mod tray;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -241,12 +243,21 @@ fn cmd_gui() -> Result<()> {
     init_file_logging();
     tracing::info!("llm-manager {} starting", env!("CARGO_PKG_VERSION"));
 
-    let cfg = load_or_default()?;
+    let mut cfg = load_or_default()?;
+    // One-time sync: reflect the actual OS autostart state so the Settings
+    // checkbox is accurate even if the entry was set/cleared outside the app.
+    cfg.launch_at_login = autostart::autostart_enabled();
+
+    // Start hidden when start_minimized is set and the proxy is already running.
+    let start_hidden = cfg.start_minimized && process::is_running();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("llm-manager")
         .with_inner_size([900.0, 650.0])
         .with_min_inner_size([600.0, 420.0]);
+    if start_hidden {
+        viewport = viewport.with_visible(false);
+    }
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }

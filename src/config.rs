@@ -16,6 +16,12 @@ pub struct AppConfig {
     pub models: Vec<ModelConfig>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Hide the main window on launch when the proxy is already running.
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// Register llm-manager to start with the OS (platform-specific).
+    #[serde(default)]
+    pub launch_at_login: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +250,8 @@ impl AppConfig {
         Self {
             server: ServerConfig::default(),
             mcp_servers: vec![],
+            start_minimized: false,
+            launch_at_login: false,
             models: vec![
                 ModelConfig {
                     name: "qwen3-coder".into(),

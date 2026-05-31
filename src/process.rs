@@ -319,6 +319,11 @@ pub fn process_alive(pid: u32) -> bool {
     pid_alive(pid)
 }
 
+/// Returns `true` if a LiteLLM PID file exists and the process is still alive.
+pub fn is_running() -> bool {
+    read_pid().is_some_and(process_alive)
+}
+
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
