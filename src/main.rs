@@ -20,6 +20,7 @@ mod process;
 mod setup;
 mod stats;
 mod tray;
+mod updater;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

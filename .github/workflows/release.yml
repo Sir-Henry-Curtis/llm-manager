@@ -150,13 +150,23 @@ jobs:
       - name: Display downloaded artifacts
         run: find artifacts/ -type f | sort
 
+      - name: Rename binaries and generate SHA256SUMS
+        run: |
+          mv artifacts/llm-manager-linux-x86_64/llm-manager   artifacts/llm-manager-linux-x86_64
+          mv artifacts/llm-manager-macos-arm64/llm-manager    artifacts/llm-manager-macos-arm64
+          mv artifacts/llm-manager-windows-x86_64.exe/llm-manager.exe artifacts/llm-manager-windows-x86_64.exe
+          cd artifacts
+          sha256sum llm-manager-linux-x86_64 llm-manager-macos-arm64 llm-manager-windows-x86_64.exe > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            artifacts/llm-manager-linux-x86_64/llm-manager
-            artifacts/llm-manager-macos-arm64/llm-manager
-            artifacts/llm-manager-windows-x86_64.exe/llm-manager.exe
+            artifacts/llm-manager-linux-x86_64
+            artifacts/llm-manager-macos-arm64
+            artifacts/llm-manager-windows-x86_64.exe
+            artifacts/SHA256SUMS
             artifacts/llm-manager-linux.deb/*.deb
             artifacts/llm-manager-linux.rpm/*.rpm

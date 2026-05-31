@@ -22,6 +22,13 @@ pub struct AppConfig {
     /// Register llm-manager to start with the OS (platform-specific).
     #[serde(default)]
     pub launch_at_login: bool,
+    /// Check GitHub releases for updates on startup.  Set to `false` to opt out.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +259,7 @@ impl AppConfig {
             mcp_servers: vec![],
             start_minimized: false,
             launch_at_login: false,
+            auto_check_updates: true,
             models: vec![
                 ModelConfig {
                     name: "qwen3-coder".into(),

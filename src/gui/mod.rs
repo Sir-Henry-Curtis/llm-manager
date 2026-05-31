@@ -18,7 +18,7 @@ mod setup_ui;
 use background::{
     start_app_log_forwarder, start_hf_popular_fetch, start_lmstudio_scan, start_log_tail,
     start_mcp_discovery, start_model_tags_fetch, start_popular_fetch, start_startup_checks,
-    start_status_polling,
+    start_status_polling, start_update_check,
 };
 
 // ---------------------------------------------------------------------------
@@ -232,6 +232,14 @@ pub struct GuiState {
     pub llama_pids: HashMap<String, u32>,
     /// True while a llama-server install is in progress.
     pub llama_installing: bool,
+    /// Available update, set by the background update check at startup.
+    pub update_info: Option<crate::updater::UpdateInfo>,
+    /// True while an update binary is being downloaded.
+    pub update_downloading: bool,
+    /// True when a staged binary is ready to be applied.
+    pub update_staged: bool,
+    /// Download error, if any.
+    pub update_error: Option<String>,
 }
 
 impl GuiState {
@@ -319,6 +327,10 @@ impl GuiState {
             pg_setup: PgSetupState::Idle,
             llama_pids: HashMap::new(),
             llama_installing: false,
+            update_info: None,
+            update_downloading: false,
+            update_staged: crate::updater::has_staged_update(),
+            update_error: None,
         }
     }
 }
@@ -378,6 +390,7 @@ pub struct LLMManagerApp {
     pub(super) add_backend_error: Option<String>,
     lmstudio_scan_started: bool,
     mcp_discover_started: bool,
+    update_check_started: bool,
     /// System tray icon and menu (None on Linux or when tray creation fails).
     pub(super) tray: Option<crate::tray::TrayState>,
 }
@@ -441,6 +454,7 @@ impl LLMManagerApp {
             add_backend_error: None,
             lmstudio_scan_started: false,
             mcp_discover_started: false,
+            update_check_started: false,
             tray,
         }
     }
@@ -479,6 +493,10 @@ impl eframe::App for LLMManagerApp {
         if !self.mcp_discover_started {
             self.mcp_discover_started = true;
             start_mcp_discovery(Arc::clone(&self.state), ctx.clone());
+        }
+        if !self.update_check_started && self.config.auto_check_updates {
+            self.update_check_started = true;
+            start_update_check(Arc::clone(&self.state), ctx.clone());
         }
 
         ctx.request_repaint_after(Duration::from_secs(3));
@@ -687,6 +705,7 @@ impl eframe::App for LLMManagerApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add_space(4.0);
+                    self.draw_update_banner(ui, ctx);
                     self.draw_ollama_error_banner(ui);
                     self.draw_repair_banner(ui, ctx);
                     self.draw_proxy_controls(ui, ctx);

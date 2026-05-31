@@ -1011,3 +1011,14 @@ pub(super) fn start_lmstudio_scan(state: Arc<Mutex<GuiState>>, ctx: egui::Contex
         ctx.request_repaint();
     });
 }
+
+/// Check GitHub releases once at startup and store the result in `GuiState`.
+pub(super) fn start_update_check(state: Arc<Mutex<GuiState>>, ctx: egui::Context) {
+    thread::spawn(move || {
+        if let Some(info) = crate::updater::check_for_update() {
+            tracing::info!("Update available: v{}", info.version);
+            state.lock().unwrap().update_info = Some(info);
+            ctx.request_repaint();
+        }
+    });
+}

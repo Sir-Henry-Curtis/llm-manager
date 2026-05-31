@@ -43,6 +43,9 @@ zip = "2"
 # Open URLs in the default system browser
 open = "5"
 
+# SHA-256 for update binary verification
+sha2 = { version = "0.10", features = ["oid"] }
+
 # ICO file parsing for application icon
 ico = "0.3"
 

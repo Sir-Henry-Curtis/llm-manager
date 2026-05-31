@@ -56,4 +56,90 @@ impl LLMManagerApp {
             });
         ui.add_space(4.0);
     }
+
+    /// Blue update-available banner.  Shows download progress, then a
+    /// "Restart to Apply" button once the staged binary is ready.
+    pub(super) fn draw_update_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (info, downloading, staged, err) = {
+            let s = self.state.lock().unwrap();
+            (
+                s.update_info.clone(),
+                s.update_downloading,
+                s.update_staged,
+                s.update_error.clone(),
+            )
+        };
+
+        // Nothing to show unless an update was found or a staged binary exists.
+        if info.is_none() && !staged {
+            return;
+        }
+
+        let version = info.as_ref().map(|i| i.version.as_str()).unwrap_or("?");
+        let frame_color = Color32::from_rgb(40, 80, 140);
+
+        egui::Frame::new()
+            .fill(frame_color)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .corner_radius(egui::CornerRadius::same(4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if staged {
+                        ui.label(
+                            RichText::new(format!("↑ v{version} downloaded and verified."))
+                                .color(Color32::WHITE)
+                                .small(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !downloading,
+                                    egui::Button::new(
+                                        RichText::new("Restart to Apply").small(),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.do_apply_update();
+                            }
+                        });
+                    } else if downloading {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(
+                            RichText::new(format!("Downloading v{version}…"))
+                                .color(Color32::WHITE)
+                                .small(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("↑ llm-manager v{version} is available."))
+                                .color(Color32::WHITE)
+                                .small(),
+                        );
+                        if let Some(e) = &err {
+                            ui.label(
+                                RichText::new(format!("✗ {e}"))
+                                    .color(Color32::LIGHT_RED)
+                                    .small(),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .button(RichText::new("Skip").small())
+                                .clicked()
+                            {
+                                self.state.lock().unwrap().update_info = None;
+                            }
+                            if ui
+                                .button(RichText::new("Download").small())
+                                .clicked()
+                            {
+                                self.do_download_update(ctx.clone());
+                            }
+                        });
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
 }

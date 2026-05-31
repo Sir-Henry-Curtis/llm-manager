@@ -91,6 +91,63 @@ impl LLMManagerApp {
         });
     }
 
+    /// Download the staged update binary in the background.
+    pub(super) fn do_download_update(&self, ctx: egui::Context) {
+        let info = match self.state.lock().unwrap().update_info.clone() {
+            Some(i) => i,
+            None => return,
+        };
+        let state = Arc::clone(&self.state);
+        {
+            let mut s = state.lock().unwrap();
+            s.update_downloading = true;
+            s.update_error = None;
+            s.console.push_line(format!("── Downloading update v{} ──", info.version));
+        }
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let log = {
+                let state = Arc::clone(&state);
+                let ctx = ctx.clone();
+                move |msg: String| {
+                    state.lock().unwrap().console.push_line(msg);
+                    ctx.request_repaint();
+                }
+            };
+            match crate::updater::download_and_stage(&info, &log) {
+                Ok(()) => {
+                    let mut s = state.lock().unwrap();
+                    s.update_staged = true;
+                    s.update_downloading = false;
+                }
+                Err(e) => {
+                    log(format!("✗ Download failed: {e}"));
+                    let mut s = state.lock().unwrap();
+                    s.update_downloading = false;
+                    s.update_error = Some(e.to_string());
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Stop all managed sub-processes and apply the staged update.
+    pub(super) fn do_apply_update(&self) {
+        // Stop llama-servers so they don't get orphaned.
+        stop_llama_servers(&self.state);
+        // Attempt to stop LiteLLM gracefully (best-effort).
+        let _ = crate::process::stop();
+        // Apply — this either exec-replaces the process (Unix) or exits (Windows).
+        if let Err(e) = crate::updater::restart_and_apply() {
+            tracing::error!("Failed to apply update: {e}");
+            self.state
+                .lock()
+                .unwrap()
+                .console
+                .push_line(format!("✗ Apply update failed: {e}"));
+        }
+    }
+
     pub(super) fn do_restart(&self, ctx: egui::Context) {
         let state = Arc::clone(&self.state);
         let cfg_fallback = self.config.clone();
