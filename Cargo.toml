@@ -1,6 +1,6 @@
 [package]
 name = "llm-manager"
-version = "0.10.0"
+version = "0.13.0"
 edition = "2021"
 description = "Native desktop manager for LiteLLM + Ollama — GPU-aware model browser, proxy lifecycle, and MCP server configuration in one binary"
 authors = ["jlbrian7 <jlbrian7@gmail.com>"]
