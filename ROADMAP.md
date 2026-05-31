@@ -4,7 +4,7 @@
 
 Native egui desktop app that manages a local LiteLLM proxy backed by Ollama and other compatible backends. Ships a GPU-aware model browser for both the Ollama registry and HuggingFace Hub (GGUF), a one-click LiteLLM setup flow, proxy lifecycle control (start/stop/restart), a VRAM monitor, per-model size-switching pills, MCP server config, a full CLI mirror of all GUI operations, a randomly-generated API key with GUI reveal/copy/rotate, disk-usage display per model and totalled in the footer, update-available badges backed by live digest comparison, a sequential download queue with per-model Cancel and Dequeue buttons, an embedded console that unifies setup output and proxy logs (level/keyword filter, stdin input bar, ring-buffered), an amber repair banner for incomplete installs, a Settings window (Components / Server / Advanced tabs) with one-click repair, app-level rolling file log via `tracing`+`tracing-appender`, cross-platform CPU bar via `sysinfo`, per-model SQLite request stats (count, tokens, p50/p95 latency, sparkline), Ollama error banners for CUDA/OOM/version-mismatch events, a live admin UI health indicator with one-click open, **multi-backend routing** (llama.cpp, vLLM, LM Studio, OpenAI-compatible servers) with live health indicators and one-click LM Studio import, and pre-built binaries for Linux/macOS/Windows published via GitHub Actions on every tagged release. 88-test suite; CI on Linux, macOS, and Windows. GUI code split into a clean 9-file module tree (`src/gui/*.rs`).
 
-**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0), M7 (v0.8.0), M8 (v0.9.0), M9 (v0.10.0), M10 (v0.11.0), M11 (v0.12.0), M12 (v0.13.0), M13 (v0.14.0).
+**Completed milestones:** M1 (v0.2.0), M2 (v0.3.0), M3 (v0.4.0), M4 (v0.5.0), M5 (v0.6.0), M6 (v0.7.0), M7 (v0.8.0), M8 (v0.9.0), M9 (v0.10.0), M10 (v0.11.0), M11 (v0.12.0), M12 (v0.13.0), M13 (v0.14.0), M14 (v0.15.0).
 
 ---
 
@@ -540,26 +540,26 @@ The single-file `src/gui.rs` grew to 3 400+ lines through M7. Each new panel, ba
 
 | Task | Notes | Status |
 | --- | --- | --- |
-| Update check on startup | `GET https://api.github.com/repos/{owner}/llm-manager/releases/latest`; compare tag to current version | todo |
-| Update notification | Non-intrusive banner in the GUI; "Update to v{X.Y.Z}" button | todo |
-| Background download | Download release binary for current platform to a temp path; verify SHA-256 against release checksum file | todo |
-| Apply update | Replace running binary on next launch (write to temp, rename on exit); prompt to restart | todo |
-| Opt-out setting | `[updates] auto_check = false` in config; respects user preference | todo |
-| Release checklist | `RELEASE.md` with step-by-step: bump version, tag, push, watch CI, verify artifacts | todo |
-| CI: multi-platform matrix | `ubuntu-latest`, `macos-latest`, `windows-latest`; all three must pass before release workflow runs | todo |
-| CI: clippy gate | `cargo clippy -- -D warnings` required to pass on all platforms | todo |
-| CI: test gate | `cargo test` required to pass on all platforms | todo |
-| Semantic versioning policy | `MAJOR.MINOR.PATCH`: breaking CLI or config changes bump MAJOR; features bump MINOR | todo |
+| Update check on startup | `check_for_update()` in `src/updater.rs`; queries `ggml-org/llm-manager` releases API; compares semver tags | ✅ |
+| Update notification | Blue banner in central panel: "vX.Y.Z available — Download / Skip"; spinner while downloading | ✅ |
+| Background download | `download_and_stage()`: streams binary to `{data_dir}/update/staged[.exe]`, verifies SHA-256 against `SHA256SUMS` asset | ✅ |
+| Apply update | `restart_and_apply()`: atomic `rename + exec` on Unix; PowerShell copy-and-relaunch on Windows | ✅ |
+| Opt-out setting | `auto_check_updates: bool` in `AppConfig` (default `true`; serde default preserves backward-compat) | ✅ |
+| Release checklist | `RELEASE.md`: version bump → CI verify → tag → push → watch workflow → verify artifacts | ✅ |
+| CI: multi-platform matrix | `ci.yml` already runs ubuntu/macos/windows on every push and PR | ✅ |
+| CI: clippy gate | `cargo clippy -- -D warnings` in every CI run | ✅ |
+| CI: test gate | `cargo test` in every CI run | ✅ |
+| Semantic versioning policy | Documented in `RELEASE.md`: MAJOR=breaking CLI/config, MINOR=new feature, PATCH=bugfix/dep | ✅ |
 
 **Acceptance criteria:**
 
-- A user on v0.11.0 sees a banner when v0.12.0 ships and can apply the update from the GUI.
-- SHA-256 verification prevents a corrupted download from being applied.
-- The release workflow is repeatable by any maintainer following `RELEASE.md`.
-- `cargo test` passes with zero failures on Linux and macOS.
-- `cargo clippy -- -D warnings` produces zero warnings.
-- CI is green before the milestone version is tagged.
-- All new code introduced in this milestone is covered by unit or integration tests.
+- ✅ A user on an older version sees the banner when a new release is published and can apply the update from the GUI.
+- ✅ SHA-256 verification prevents a corrupted download from being applied.
+- ✅ The release workflow is repeatable by any maintainer following `RELEASE.md`.
+- ✅ `cargo test` passes with zero failures on Linux and macOS. (118 tests)
+- ✅ `cargo clippy -- -D warnings` produces zero warnings.
+- ✅ CI is green before the milestone version is tagged.
+- ✅ All new code introduced in this milestone is covered by unit or integration tests.
 
 ---
 
@@ -672,5 +672,5 @@ Cross-cutting issues tracked here; assigned to milestones above.
 | 11 — Model Routing and VRAM Policies | v0.12.0 | API-based browsing, index cache, VRAM eviction, aliases | ✅ |
 | 12 — llama-server Install and Process Lifecycle | v0.13.0 | One-click install, auto-start/stop with proxy | ✅ |
 | 13 — OS Integration | v0.14.0 | Tray, autostart, Wayland | ✅ |
-| 14 — Auto-Update and Release Gates | v0.15.0 | Self-update, CI pipeline | todo |
+| 14 — Auto-Update and Release Gates | v0.15.0 | Self-update, CI pipeline | ✅ |
 | 15 — v1.0 Production Readiness | v1.0.0 | QA, plugin API, docs complete | todo |
